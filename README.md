@@ -9,6 +9,7 @@
   <a href="#quickstart">Quickstart</a> |
   <a href="#benchmarks">Benchmarks</a> |
   <a href="#security">Security</a> |
+  <a href="https://pypi.org/project/simeron-recall/">PyPI</a> |
   <a href="https://colab.research.google.com/github/simeronAI/simeron-recall/blob/main/examples/simeron_recall_colab.ipynb">Colab</a> |
   <a href="https://huggingface.co/SimeronAI/simeron-recall">Hugging Face</a> |
   <a href="https://huggingface.co/spaces/SimeronAI/simeron-recall-demo">Demo</a> |
@@ -26,24 +27,24 @@ On BEIR Quora, the whole encrypted index is 10x to 45x smaller than Zvec, LanceD
 ## Install
 
 ```bash
-pip install "simeron-recall[all] @ git+https://github.com/simeronAI/simeron-recall.git"
+pip install simeron-recall
 ```
 
-The multi-threaded C engine compiles automatically during install with no extra dependencies, and falls back to NumPy if no C compiler is installed.
+Pre-built wheels include the multi-threaded C engine for Linux, macOS, and Windows (with automatic source build or NumPy fallback on other platforms).
 
 <details>
-<summary>Minimal install and optional extras</summary>
+<summary>Full bundle and optional extras</summary>
 
 ```bash
-# Core package (RecallStore, CLI, local PyTorch/Transformers embedders)
-pip install git+https://github.com/simeronAI/simeron-recall.git
+# Full bundle (adds FAISS, sentence-transformers, accelerate, sentencepiece, and Linux CUDA Triton)
+pip install "simeron-recall[all]"
 
 # Optional extras
-pip install "simeron-recall[faiss] @ git+https://github.com/simeronAI/simeron-recall.git"           # faiss-cpu>=1.8.0
-pip install "simeron-recall[triton] @ git+https://github.com/simeronAI/simeron-recall.git"          # triton>=2.2.0 (Linux x86_64 CUDA)
-pip install "simeron-recall[qwen35] @ git+https://github.com/simeronAI/simeron-recall.git"          # transformers>=5.2.0, torch>=2.4.0, accelerate>=1.1.0
-pip install "simeron-recall[embeddinggemma] @ git+https://github.com/simeronAI/simeron-recall.git"  # sentence-transformers>=3.0.0
-pip install "simeron-recall[dev] @ git+https://github.com/simeronAI/simeron-recall.git"             # pytest>=8.0.0
+pip install "simeron-recall[faiss]"           # faiss-cpu>=1.8.0
+pip install "simeron-recall[triton]"          # triton>=2.2.0 (Linux x86_64 CUDA)
+pip install "simeron-recall[qwen35]"          # transformers>=5.2.0, torch>=2.4.0, accelerate>=1.1.0
+pip install "simeron-recall[embeddinggemma]"  # sentence-transformers>=3.0.0
+pip install "simeron-recall[dev]"             # pytest>=8.0.0
 ```
 
 </details>
