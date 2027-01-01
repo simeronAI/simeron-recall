@@ -1,0 +1,11 @@
+include LICENSE README.md CONTRIBUTING.md SECURITY.md pyproject.toml setup.py
+include simeron_recall/*.c simeron_recall/*.h
+recursive-include tests *.py
+recursive-include examples *.py *.ipynb
+include benchmarks/benchmark_industry_rags.py
+include scripts/verify_release.py
+prune artifacts_ready
+prune assets
+prune hf_space
+prune .github
+global-exclude __pycache__ *.py[cod] *.so *.pyd *.dll *.o *.obj .DS_Store *.srm

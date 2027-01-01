@@ -1,0 +1,2053 @@
+"""Asymmetric Haar-Rotated RaBitQ Quantized Key Index (1-bit / 2-bit / 4-bit) + Unsupervised Conformal Gate.
+
+v0.7.0 hardened:
+  - Complete GDPR erasure (`erase_row`) across RAM, GPU/MPS buffers, and immediate FAISS heap clear.
+  - Strict `has_s2` conformal margin guard (prevents 1-active-record bypass of `tau_hi` / Tier-2!).
+  - Erased-row exclusion inside `calibrate_conformal` and `_score_candidates_rotated`.
+  - Pre-uploaded device projection matrices (`_Q_dev`, `_mu_dev`, `_pcs_dev`) for zero first-query stall.
+  - Fused Triton 4-bit scan on CUDA, algebraic bitwise 4-bit scan on MPS/CPU (2.5-3x faster, 0 `.long()`).
+"""
+from __future__ import annotations
+
+import io
+import math
+import os
+import sys
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from . import _simd_cpu
+from .ivf import (
+    DEFAULT_IVF_MIN_DOCS,
+    IVF_UNASSIGNED,
+    IVFRaBitQIndex,
+    fit_spherical_kmeans,
+    recommended_nlist,
+    recommended_nprobe,
+)
+from .kernels import rabitq4_asymmetric_scan
+from .math_ops import apply_abtt_norm, best_cuda_low_dtype
+from .serialization import SRMSecurityError
+
+try:
+    import zstandard as _zstd
+
+    _HAS_ZSTD = True
+except ImportError:  # pragma: no cover
+    _zstd = None  # type: ignore[assignment]
+    _HAS_ZSTD = False
+
+_MAX_RABITQ_ZSTD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB sanity bound
+
+
+def _zstd_compress_l1(arr: np.ndarray) -> bytes | None:
+    if not _HAS_ZSTD:
+        return None
+    raw = np.ascontiguousarray(arr, dtype=np.uint8).tobytes()
+    if not raw:
+        return None
+    comp = _zstd.ZstdCompressor(level=1).compress(raw)
+    return comp if len(comp) < len(raw) else None
+
+
+def _zstd_decompress_exact(raw_u8: np.ndarray, expected_bytes: int, label: str) -> bytes:
+    if not _HAS_ZSTD:
+        raise ImportError(
+            f"Loading zstd-compressed {label} requires `zstandard>=0.22.0`. Install with `pip install zstandard`."
+        )
+    if expected_bytes < 0 or expected_bytes > _MAX_RABITQ_ZSTD_BYTES:
+        raise SRMSecurityError(f"Invalid expected_bytes={expected_bytes} for {label}")
+    raw = np.ascontiguousarray(raw_u8, dtype=np.uint8).tobytes()
+    if not raw:
+        if expected_bytes == 0:
+            return b""
+        raise SRMSecurityError(f"Empty zstd payload for non-empty {label}")
+    try:
+        fp = _zstd.get_frame_parameters(raw)
+    except Exception as exc:
+        raise SRMSecurityError(f"Corrupted zstd frame header in {label}: {exc}") from exc
+    unknown_sz = getattr(_zstd, "CONTENTSIZE_UNKNOWN", 0xFFFFFFFFFFFFFFFF)
+    error_sz = getattr(_zstd, "CONTENTSIZE_ERROR", 0xFFFFFFFFFFFFFFFE)
+    if fp.content_size == error_sz:
+        raise SRMSecurityError(f"Corrupted zstd frame content size in {label}.")
+    if fp.content_size != unknown_sz and int(fp.content_size) > expected_bytes:
+        raise SRMSecurityError(
+            f"{label} zstd frame claims {fp.content_size} bytes > expected {expected_bytes} (zip-bomb blocked)."
+        )
+    dctx = _zstd.ZstdDecompressor()
+    chunks: list[bytes] = []
+    total = 0
+    limit = expected_bytes + 1
+    try:
+        with dctx.stream_reader(io.BytesIO(raw), read_across_frames=True) as reader:
+            while total < limit:
+                ch = reader.read(min(131072, limit - total))
+                if not ch:
+                    break
+                chunks.append(ch)
+                total += len(ch)
+    except Exception as exc:
+        raise SRMSecurityError(f"Failed to decompress {label}: {exc}") from exc
+    if total > expected_bytes:
+        raise SRMSecurityError(f"{label} exceeded expected {expected_bytes} bytes (zip-bomb blocked).")
+    if total != expected_bytes:
+        raise SRMSecurityError(f"{label} length mismatch: got {total}, expected {expected_bytes}.")
+    return b"".join(chunks)
+
+# On macOS (especially Apple Silicon), PyTorch and faiss-cpu wheels bundle conflicting libomp.dylib
+# runtimes that trigger SIGABRT on IndexBinaryFlat.search(). NumPy's uint64 bitwise_count uses ARM64
+# NEON hardware popcount natively with zero OpenMP conflict; set SIMERON_USE_FAISS_DARWIN=1 to override.
+if sys.platform == "darwin" and os.environ.get("SIMERON_USE_FAISS_DARWIN") != "1":
+    faiss = None  # type: ignore
+    HAS_FAISS = False
+else:
+    try:
+        import faiss
+
+        HAS_FAISS = True
+    except Exception:
+        faiss = None  # type: ignore
+        HAS_FAISS = False
+
+_LM2_THR = 0.98159883
+_LM2_C0 = 0.45278003
+_LM2_C1 = 1.51041761
+_Q4_CLIP_SIGMA = 3.5
+
+
+class ConformalRaBitQ:
+    """Asymmetric Haar-Rotated RaBitQ Quantized Key Index (1-bit / 2-bit / 4-bit) paired with
+    strictly unsupervised Spherical-Midpoint Conformal Peak-Margin Gating.
+    """
+
+    def __init__(
+        self,
+        mu_key: torch.Tensor,
+        pcs_key: torch.Tensor,
+        d_key: int = 1024,
+        key_bits: int = 1,
+        rerank_k: int = 256,
+        seed: int = 777,
+        device: str = "cpu",
+        *,
+        ivf_nlist: int | None = None,
+        ivf_nprobe: int | None = None,
+        ivf_min_docs: int = DEFAULT_IVF_MIN_DOCS,
+        residual: bool = False,
+    ):
+        assert key_bits in (1, 2, 4)
+        assert int(d_key) > 0 and int(d_key) % 8 == 0, f"d_key must be a positive multiple of 8, got {d_key}"
+        self._mu_key = mu_key.detach().float().cpu().clone().contiguous()
+        self._pcs_key = pcs_key.detach().float().cpu().clone().contiguous()
+        self._mu_dev: torch.Tensor | None = None
+        self._pcs_dev: torch.Tensor | None = None
+        self.d_key = int(d_key)
+        self.key_bits = int(key_bits)
+        self.rerank_k = int(rerank_k)
+        self.seed = int(seed)
+        self.device = torch.device(device)
+        self.inv_sqrt_d = 1.0 / math.sqrt(float(d_key))
+        self.sqrt_d = math.sqrt(float(d_key))
+        self.lim4 = _Q4_CLIP_SIGMA / self.sqrt_d
+        self.residual_format: bool = bool(residual and self.key_bits in (1, 4))
+
+        g = torch.Generator(device="cpu").manual_seed(self.seed & 0x7FFFFFFFFFFFFFFF)
+        A = torch.randn((d_key, d_key), generator=g, dtype=torch.float64)
+        Q, R = torch.linalg.qr(A)
+        Q = Q * torch.sign(torch.diag(R)).unsqueeze(0)
+        self.Q_np = np.ascontiguousarray(Q.float().numpy(), dtype=np.float32)
+        self._Q_T_np = np.ascontiguousarray(self.Q_np.T, dtype=np.float32)
+        self._sync_abtt_cache()
+
+        self.packed_sign: np.ndarray | None = None
+        self.packed_mag: np.ndarray | None = None
+        self.packed_4bit: np.ndarray | None = None
+        self.packed_ex3: np.ndarray | None = None
+        self.beta_f16: np.ndarray | None = None
+        self.f1b_f16: np.ndarray | None = None
+        self.f4b_f16: np.ndarray | None = None
+        self._cpu_sign_plane: np.ndarray | None = None
+        self.alpha_f16: np.ndarray | None = None
+        self._alpha_f32_cpu: np.ndarray | None = None
+        self.erased_mask: np.ndarray = np.zeros(0, dtype=bool)
+        self._n_erased: int = 0
+        self._bin_index = None
+        self._bin_index_dirty = False
+        self.n_entries = 0
+
+        self.ivf_nlist: int | None = None if ivf_nlist is None else int(ivf_nlist)
+        self.ivf_nprobe: int | None = None if ivf_nprobe is None else int(ivf_nprobe)
+        self.ivf_min_docs: int = int(ivf_min_docs)
+        self.ivf: IVFRaBitQIndex | None = None
+
+        self._Q_dev: torch.Tensor | None = None
+        self._packed2_dev: torch.Tensor | None = None
+        self._packed4_dev: torch.Tensor | None = None
+        self._inv_scale_dev: torch.Tensor | None = None
+        self._lut2_byte_dev: torch.Tensor | None = None
+
+        self.tau_hi = 0.65
+        self.tau_lo = 0.40
+        self.delta_gap = 0.12
+        self._popcnt_lut = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+        self._levels4_np = (((np.arange(16, dtype=np.float32) + 0.5) / 8.0 - 1.0) * self.lim4).astype(np.float32)
+
+    @property
+    def mu_key(self) -> torch.Tensor:
+        return self._mu_key
+
+    @mu_key.setter
+    def mu_key(self, value: torch.Tensor) -> None:
+        self._mu_key = value.detach().float().cpu().clone().contiguous()
+        self._mu_dev = None
+        self._sync_abtt_cache()
+
+    @property
+    def pcs_key(self) -> torch.Tensor:
+        return self._pcs_key
+
+    @pcs_key.setter
+    def pcs_key(self, value: torch.Tensor) -> None:
+        self._pcs_key = value.detach().float().cpu().clone().contiguous()
+        self._pcs_dev = None
+        self._sync_abtt_cache()
+
+    def _sync_abtt_cache(self) -> None:
+        # Direct contiguous views of owned CPU tensors + version counters so both rebinding
+        # and in-place mutations (zero_(), add_(), copy_()) stay 100% synced!
+        self._mu_key = self._mu_key.detach().float().cpu().contiguous()
+        self._pcs_key = self._pcs_key.detach().float().cpu().contiguous()
+        self._mu_np = self._mu_key.numpy()
+        self._pcs_np = self._pcs_key.numpy()
+        self._mu_ver: int = int(self._mu_key._version)
+        self._pcs_ver: int = int(self._pcs_key._version)
+        self._has_abtt_flag = bool(
+            (self._pcs_np.size > 0 and float(np.max(np.abs(self._pcs_np))) > 1e-9)
+            or (self._mu_np.size > 0 and float(np.max(np.abs(self._mu_np))) > 1e-9)
+        )
+
+    def _ensure_abtt_synced(self) -> None:
+        if int(self._mu_key._version) != self._mu_ver or int(self._pcs_key._version) != self._pcs_ver:
+            self._mu_dev = None
+            self._pcs_dev = None
+            self._sync_abtt_cache()
+
+    def _has_abtt(self) -> bool:
+        self._ensure_abtt_synced()
+        return self._has_abtt_flag
+
+    def _rotate_unit(self, raw_keys: torch.Tensor) -> np.ndarray:
+        self._ensure_abtt_synced()
+        if isinstance(raw_keys, torch.Tensor):
+            rk_np = raw_keys.detach().float().cpu().numpy()
+        else:
+            rk_np = np.asarray(raw_keys, dtype=np.float32)
+        if rk_np.ndim == 1:
+            rk_np = rk_np[None, :]
+        if self._has_abtt_flag:
+            xc = rk_np - self._mu_np[None, :]
+            if self._pcs_np.size > 0:
+                xc = xc - (xc @ self._pcs_np.T) @ self._pcs_np
+        else:
+            xc = rk_np
+        finite_row = np.isfinite(xc).all(axis=-1)
+        if not bool(finite_row.all()):
+            xc = np.where(finite_row[:, None], xc, np.float32(0.0))
+        norms = np.linalg.norm(xc, axis=-1, keepdims=True)
+        u = np.where(
+            finite_row[:, None] & np.isfinite(norms) & (norms >= 1e-6),
+            xc / np.maximum(norms, np.float32(1e-6)),
+            np.float32(0.0),
+        ).astype(np.float32, copy=False)
+        if u.ndim == 2 and u.shape[0] == 1 and u.shape[1] == self.d_key and _simd_cpu.HAS_NATIVE_SIMD:
+            return _simd_cpu.matvec_f32(self._Q_T_np, u[0])[None, :]
+        return u @ self.Q_np
+
+    def _ensure_dev_proj(self) -> None:
+        self._ensure_abtt_synced()
+        if self._Q_dev is None:
+            self._Q_dev = torch.from_numpy(self.Q_np).to(self.device)
+        if self._mu_dev is None:
+            self._mu_dev = self.mu_key.to(self.device)
+        if self._pcs_dev is None:
+            self._pcs_dev = self.pcs_key.to(self.device)
+
+    def _rotate_unit_dev(self, raw_keys: torch.Tensor) -> torch.Tensor:
+        self._ensure_dev_proj()
+        if isinstance(raw_keys, torch.Tensor):
+            x = raw_keys.detach().to(device=self.device, dtype=torch.float32)
+        else:
+            x = torch.as_tensor(raw_keys, dtype=torch.float32, device=self.device)
+        if x.ndim == 1:
+            x = x.unsqueeze(0)
+        if self._has_abtt():
+            x = x - self._mu_dev
+            if self._pcs_dev is not None and self._pcs_dev.numel() > 0:
+                x = x - (x @ self._pcs_dev.T) @ self._pcs_dev
+        x = F.normalize(x, dim=-1, eps=1e-6)
+        return x @ self._Q_dev
+
+    def _scan_dtype(self) -> torch.dtype:
+        if self.device.type == "cuda":
+            return best_cuda_low_dtype(self.device)
+        if self.device.type == "mps":
+            return torch.float16
+        return torch.float32
+
+    def _extract_sign_plane_from_4bit(self, p4: np.ndarray) -> np.ndarray:
+        """Extract exact 1-bit sign plane (`q4 >= 8` iff `z >= 0`) from packed 4-bit nibbles (0 B extra disk)."""
+        N = int(p4.shape[0])
+        out = np.empty((N, self.d_key // 8), dtype=np.uint8)
+        blk = 16384
+        for s0 in range(0, N, blk):
+            s1 = min(N, s0 + blk)
+            ch = p4[s0:s1]
+            sb = np.empty((s1 - s0, self.d_key), dtype=np.uint8)
+            sb[:, 0::2] = (ch & 0x08) >> 3
+            sb[:, 1::2] = (ch & 0x80) >> 7
+            out[s0:s1] = np.packbits(sb, axis=-1)
+        return np.ascontiguousarray(out)
+
+    def _sync_device_index(self) -> None:
+        """Build compact device-resident buffers for fast CUDA / MPS / CPU 2-bit and 4-bit scanning."""
+        if self.n_entries == 0:
+            self._packed4_dev = None
+            self._packed2_dev = None
+            self._inv_scale_dev = None
+            self._cpu_sign_plane = None
+            self._alpha_f32_cpu = None
+            return
+
+        if self.alpha_f16 is not None:
+            self._alpha_f32_cpu = np.ascontiguousarray(self.alpha_f16, dtype=np.float32)
+
+        if self.device.type in ("cuda", "mps"):
+            self._ensure_dev_proj()
+
+        if self.key_bits == 4 and self.packed_4bit is not None and self.alpha_f16 is not None:
+            self._packed4_dev = torch.from_numpy(self.packed_4bit).to(self.device).contiguous()
+            self._inv_scale_dev = torch.from_numpy(self.alpha_f16.astype(np.float32)).to(self.device).contiguous()
+            if self.device.type == "cpu":
+                self._cpu_sign_plane = self._extract_sign_plane_from_4bit(self.packed_4bit)
+            else:
+                self._cpu_sign_plane = None
+        elif (
+            self.device.type in ("cuda", "mps")
+            and self.key_bits == 2
+            and self.packed_sign is not None
+            and self.packed_mag is not None
+            and self.alpha_f16 is not None
+        ):
+            sdtype = self._scan_dtype()
+            b_vals = torch.arange(256, device=self.device, dtype=torch.long)
+            lut2 = torch.tensor([-_LM2_C0, -_LM2_C1, _LM2_C0, _LM2_C1], device=self.device, dtype=torch.float32)
+            self._lut2_byte_dev = torch.stack(
+                [lut2[(b_vals >> 0) & 3], lut2[(b_vals >> 2) & 3], lut2[(b_vals >> 4) & 3], lut2[(b_vals >> 6) & 3]],
+                dim=1,
+            ).to(sdtype).contiguous()
+            N = self.n_entries
+            p2_list, inv_list = [], []
+            for s0 in range(0, N, 16384):
+                s1 = min(N, s0 + 16384)
+                sb = np.unpackbits(self.packed_sign[s0:s1], axis=-1)[:, : self.d_key]
+                mb = np.unpackbits(self.packed_mag[s0:s1], axis=-1)[:, : self.d_key]
+                c2 = ((sb << 1) | mb).astype(np.uint8)
+                p2 = c2[:, 0::4] | (c2[:, 1::4] << 2) | (c2[:, 2::4] << 4) | (c2[:, 3::4] << 6)
+                p2_list.append(torch.from_numpy(np.ascontiguousarray(p2)).to(self.device))
+                c_vec = (sb.astype(np.float32) * 2.0 - 1.0) * np.where(mb > 0, _LM2_C1, _LM2_C0).astype(np.float32)
+                norms = np.linalg.norm(c_vec, axis=-1).clip(min=1e-6)
+                alphas = self.alpha_f16[s0:s1].astype(np.float32)
+                inv_sc = np.where(alphas >= 60000.0, 0.0, 1.0 / (norms * np.clip(alphas, 1e-4, None)))
+                inv_list.append(torch.from_numpy(inv_sc.astype(np.float32)).to(self.device))
+            self._packed2_dev = torch.cat(p2_list, dim=0).contiguous()
+            self._inv_scale_dev = torch.cat(inv_list, dim=0).contiguous()
+
+    def _quantize_chunk(self, z: np.ndarray) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray, np.ndarray]:
+        z_norm = np.linalg.norm(z, axis=-1)
+        is_zero = (~np.isfinite(z_norm)) | (~np.isfinite(z).all(axis=-1)) | (z_norm < 1e-6)
+        if is_zero.any():
+            z = np.where(is_zero[:, None], np.float32(0.0), z)
+        sb = (z >= 0.0).astype(np.uint8)
+        sgn = sb.astype(np.float32) * 2.0 - 1.0
+        u_c = sgn * self.inv_sqrt_d
+        if self.key_bits == 1:
+            ps = np.ascontiguousarray(np.packbits(sb, axis=-1))
+            raw_a = np.sum(z * u_c, axis=-1).clip(min=1e-4)
+            a16 = np.where(is_zero, 65504.0, raw_a).astype(np.float16)
+            return u_c, ps, None, a16, np.empty(0, dtype=np.uint8)
+        if self.key_bits == 2:
+            ps = np.ascontiguousarray(np.packbits(sb, axis=-1))
+            mb = (np.abs(z) * self.sqrt_d >= _LM2_THR).astype(np.uint8)
+            pm = np.ascontiguousarray(np.packbits(mb, axis=-1))
+            c_vec = sgn * np.where(mb > 0, _LM2_C1, _LM2_C0).astype(np.float32)
+            c_hat = c_vec / np.linalg.norm(c_vec, axis=-1, keepdims=True).clip(min=1e-6)
+            raw_a = np.sum(z * c_hat, axis=-1).clip(min=1e-4)
+            a16 = np.where(is_zero, 65504.0, raw_a).astype(np.float16)
+            return u_c, ps, pm, a16, np.empty(0, dtype=np.uint8)
+        q4 = np.clip(np.floor((z / self.lim4 + 1.0) * 8.0), 0, 15).astype(np.uint8)
+        p4 = np.ascontiguousarray(q4[:, 0::2] | (q4[:, 1::2] << 4))
+        c4 = self._levels4_np[q4]
+        c4_norm = np.linalg.norm(c4, axis=-1).clip(min=1e-6)
+        alpha4 = np.sum(z * (c4 / c4_norm[:, None]), axis=-1).clip(min=1e-4)
+        inv_sc = np.where(is_zero, 0.0, np.minimum(1.0 / (c4_norm * alpha4), 65500.0))
+        return u_c, None, None, inv_sc.astype(np.float16), p4
+
+    def _add_batch_residual(self, raw_keys: torch.Tensor, batch_size: int = 65536) -> torch.Tensor:
+        """Orthogonal Residual IVF-ExRaBitQ (1b or 1b+3b) batch ingest with bounded streaming RAM."""
+        N = int(raw_keys.shape[0])
+        if N == 0:
+            return torch.empty((0, self.d_key), dtype=torch.float32)
+
+        old_n = self.n_entries
+        new_erased = np.zeros(N, dtype=bool)
+
+        # Bulk first ingest with N >= 16: fit orthogonal centroid(s) (nlist=1 mean or IVF k-means)
+        if old_n == 0 and N >= 16:
+            if self.ivf_nlist == 0:
+                k = 1
+            elif self.ivf_nlist is not None and self.ivf_nlist > 0:
+                k = min(int(self.ivf_nlist), max(1, N // 4))
+            elif N >= self.ivf_min_docs:
+                k = recommended_nlist(N)
+            else:
+                k = 1
+            p = 1 if k == 1 else (
+                min(k, int(self.ivf_nprobe)) if self.ivf_nprobe is not None else recommended_nprobe(k)
+            )
+
+            # Rotate all or stream in chunks
+            if N <= 200_000:
+                z_all: np.ndarray | None = self._rotate_unit(raw_keys)
+                if k == 1:
+                    valid_z = np.isfinite(z_all).all(axis=-1) & (np.linalg.norm(np.where(np.isfinite(z_all), z_all, 0.0), axis=-1) >= 1e-6)
+                    c_mean = z_all[valid_z].mean(axis=0, dtype=np.float64) if bool(valid_z.any()) else np.zeros(self.d_key, dtype=np.float64)
+                    c_norm = float(np.linalg.norm(c_mean))
+                    c0 = (c_mean / c_norm).astype(np.float32) if (math.isfinite(c_norm) and c_norm > 1e-6) else np.zeros(self.d_key, dtype=np.float32)
+                    centroids_f16 = np.ascontiguousarray(c0[None, :].astype(np.float16))
+                    doc_clusters = np.zeros(N, dtype=np.uint16) if (math.isfinite(c_norm) and c_norm > 1e-6) else np.full(N, IVF_UNASSIGNED, dtype=np.uint16)
+                else:
+                    centroids_f16, doc_clusters = fit_spherical_kmeans(
+                        z=z_all,
+                        nlist=k,
+                        d_key=self.d_key,
+                        n_iter=10,
+                        seed=self.seed,
+                        device=str(self.device) if self.device.type == "cuda" else "cpu",
+                    )
+            else:
+                z_all = None
+                if k == 1:
+                    c_acc = np.zeros(self.d_key, dtype=np.float64)
+                    for s in range(0, N, batch_size):
+                        e = min(N, s + batch_size)
+                        zc_b = self._rotate_unit(raw_keys[s:e])
+                        valid_b = np.isfinite(zc_b).all(axis=-1)
+                        if bool(valid_b.any()):
+                            c_acc += zc_b[valid_b].sum(axis=0, dtype=np.float64)
+                    c_norm = float(np.linalg.norm(c_acc))
+                    c0 = (c_acc / c_norm).astype(np.float32) if (math.isfinite(c_norm) and c_norm > 1e-6) else np.zeros(self.d_key, dtype=np.float32)
+                    centroids_f16 = np.ascontiguousarray(c0[None, :].astype(np.float16))
+                    doc_clusters = np.zeros(N, dtype=np.uint16) if (math.isfinite(c_norm) and c_norm > 1e-6) else np.full(N, IVF_UNASSIGNED, dtype=np.uint16)
+                else:
+                    # Sample training pool cleanly without materializing all N float32 vectors at once
+                    rng_t = np.random.default_rng(self.seed & 0x7FFFFFFFFFFFFFFF)
+                    t_cap = min(N, max(65536, k * 256))
+                    t_ids = np.sort(rng_t.choice(N, size=t_cap, replace=False))
+                    z_train = self._rotate_unit(raw_keys[t_ids])
+                    centroids_f16, _ = fit_spherical_kmeans(
+                        z=z_train,
+                        nlist=k,
+                        d_key=self.d_key,
+                        n_iter=10,
+                        seed=self.seed,
+                        device=str(self.device) if self.device.type == "cuda" else "cpu",
+                    )
+                    del z_train
+                    doc_clusters = np.empty(N, dtype=np.uint16)
+
+            c_f32 = np.ascontiguousarray(centroids_f16.astype(np.float32), dtype=np.float32)
+            dead_c = np.linalg.norm(c_f32, axis=-1) < 1e-6
+            has_dead = bool(dead_c.any())
+
+            sign_out = np.empty((N, self.d_key // 8), dtype=np.uint8)
+            ex3_out = np.empty((N, (self.d_key // 8) * 3), dtype=np.uint8) if self.key_bits == 4 else None
+            beta_out = np.empty(N, dtype=np.float16)
+            f1b_out = np.empty(N, dtype=np.float16)
+            f4b_out = np.empty(N, dtype=np.float16) if self.key_bits == 4 else None
+
+            for s in range(0, N, batch_size):
+                e = min(N, s + batch_size)
+                z_ch = z_all[s:e] if z_all is not None else self._rotate_unit(raw_keys[s:e])
+                z_norms = np.linalg.norm(z_ch, axis=-1)
+                is_zero = (~np.isfinite(z_norms)) | (~np.isfinite(z_ch).all(axis=-1)) | (z_norms < 1e-6)
+                if is_zero.any():
+                    z_ch = np.where(is_zero[:, None], np.float32(0.0), z_ch)
+                if z_all is None and k > 1:
+                    if bool(dead_c.all()):
+                        dc_ch = np.full(e - s, IVF_UNASSIGNED, dtype=np.uint16)
+                    else:
+                        sims = z_ch @ c_f32.T
+                        if has_dead:
+                            sims[:, dead_c] = -np.inf
+                        dc_ch = np.argmax(sims, axis=1).astype(np.uint16)
+                        if is_zero.any():
+                            dc_ch[is_zero] = IVF_UNASSIGNED
+                    doc_clusters[s:e] = dc_ch
+                else:
+                    dc_ch = doc_clusters[s:e]
+                    if is_zero.any():
+                        dc_ch = dc_ch.copy()
+                        dc_ch[is_zero] = IVF_UNASSIGNED
+                        doc_clusters[s:e] = dc_ch
+
+                has_c = (dc_ch < k) & (~is_zero)
+                beta_ch = np.zeros(e - s, dtype=np.float32)
+                r_ch = z_ch.copy()
+                if has_c.any():
+                    c_sel = c_f32[dc_ch[has_c]]
+                    b_val = np.einsum("ij,ij->i", z_ch[has_c], c_sel)
+                    beta_ch[has_c] = b_val
+                    r_ch[has_c] = z_ch[has_c] - b_val[:, None] * c_sel
+
+                ps_c, ex3_c, f1_c, f4_c = _simd_cpu.exrabitq4_quantize_batch(r_ch, key_bits=self.key_bits)
+                sign_out[s:e] = ps_c
+                beta_out[s:e] = np.clip(beta_ch, -65504.0, 65504.0).astype(np.float16)
+                f1b_out[s:e] = f1_c
+                if self.key_bits == 4 and ex3_out is not None and f4b_out is not None:
+                    ex3_out[s:e] = ex3_c
+                    f4b_out[s:e] = f4_c
+
+            self.packed_sign = sign_out
+            self.packed_ex3 = ex3_out
+            self.beta_f16 = beta_out
+            self.f1b_f16 = f1b_out
+            self.f4b_f16 = f4b_out
+            self.erased_mask = new_erased
+            self._n_erased = 0
+            self.n_entries = N
+
+            self.ivf = IVFRaBitQIndex(
+                d_key=self.d_key,
+                centroids_f16=centroids_f16,
+                doc_clusters=doc_clusters,
+                nprobe=p,
+                seed=self.seed,
+                device="cpu",
+            )
+            self.ivf.rebuild_csr(
+                self.packed_sign,
+                erased_mask=self.erased_mask,
+                beta_f16=self.beta_f16,
+                f1b_f16=self.f1b_f16,
+                Q_T_np=self._Q_T_np,
+                keep_ivf_sign_plane=False,
+            )
+            bits_0 = np.unpackbits(self.packed_sign, axis=-1)[:, : self.d_key]
+            return torch.from_numpy((bits_0.astype(np.float32) * 2.0 - 1.0) * self.inv_sqrt_d)
+
+        # Small initial batch (N < 16) or incremental streaming append: quantize raw unit z with beta=0, cid=0xFFFF
+        s_chunks, e3_chunks, f1_chunks, f4_chunks = [], [], [], []
+        for s in range(0, N, batch_size):
+            e = min(N, s + batch_size)
+            z_ch = self._rotate_unit(raw_keys[s:e])
+            z_norms = np.linalg.norm(z_ch, axis=-1)
+            is_zero = (~np.isfinite(z_norms)) | (~np.isfinite(z_ch).all(axis=-1)) | (z_norms < 1e-6)
+            if is_zero.any():
+                z_ch = np.where(is_zero[:, None], np.float32(0.0), z_ch)
+            ps_c, ex3_c, f1_c, f4_c = _simd_cpu.exrabitq4_quantize_batch(z_ch, key_bits=self.key_bits)
+            s_chunks.append(ps_c)
+            f1_chunks.append(f1_c)
+            if self.key_bits == 4:
+                e3_chunks.append(ex3_c)
+                f4_chunks.append(f4_c)
+
+        new_s = np.ascontiguousarray(np.concatenate(s_chunks, axis=0))
+        new_b = np.zeros(N, dtype=np.float16)
+        new_f1 = np.ascontiguousarray(np.concatenate(f1_chunks, axis=0))
+        new_e3 = np.ascontiguousarray(np.concatenate(e3_chunks, axis=0)) if self.key_bits == 4 else None
+        new_f4 = np.ascontiguousarray(np.concatenate(f4_chunks, axis=0)) if self.key_bits == 4 else None
+
+        self.erased_mask = np.concatenate([self.erased_mask, new_erased]) if old_n > 0 else new_erased
+        if self.packed_sign is None:
+            self.packed_sign = new_s
+            self.beta_f16 = new_b
+            self.f1b_f16 = new_f1
+            self.packed_ex3 = new_e3
+            self.f4b_f16 = new_f4
+        else:
+            assert self.beta_f16 is not None and self.f1b_f16 is not None
+            self.packed_sign = np.ascontiguousarray(np.concatenate([self.packed_sign, new_s], axis=0))
+            self.beta_f16 = np.ascontiguousarray(np.concatenate([self.beta_f16, new_b], axis=0))
+            self.f1b_f16 = np.ascontiguousarray(np.concatenate([self.f1b_f16, new_f1], axis=0))
+            if self.key_bits == 4:
+                assert self.packed_ex3 is not None and self.f4b_f16 is not None and new_e3 is not None and new_f4 is not None
+                self.packed_ex3 = np.ascontiguousarray(np.concatenate([self.packed_ex3, new_e3], axis=0))
+                self.f4b_f16 = np.ascontiguousarray(np.concatenate([self.f4b_f16, new_f4], axis=0))
+        self.n_entries = int(self.packed_sign.shape[0])
+
+        if self.ivf is not None:
+            # Keep delta rows unassigned (cid=0xFFFF) matching beta=0.0 for exact FastScan + ExRaBitQ parity
+            self.ivf.append_delta(list(range(old_n, self.n_entries)))
+            if len(self.ivf.delta_ids) > max(8192, self.n_entries // 4):
+                self.rebuild_ivf()
+        elif (self.n_entries - self._n_erased) >= 16:
+            # Small initial batch (<16) crossed the IVF threshold after incremental appends: build centroid/IVF now!
+            self.rebuild_ivf()
+
+        bits_n = np.unpackbits(new_s, axis=-1)[:, : self.d_key]
+        return torch.from_numpy((bits_n.astype(np.float32) * 2.0 - 1.0) * self.inv_sqrt_d)
+
+    def add_batch(self, raw_keys: torch.Tensor, batch_size: int = 65536) -> torch.Tensor:
+        if self.residual_format:
+            return self._add_batch_residual(raw_keys, batch_size=batch_size)
+        N = raw_keys.shape[0]
+        if N == 0:
+            return torch.empty((0, self.d_key), dtype=torch.float32)
+        u_canon_out = torch.empty((N, self.d_key), dtype=torch.float32)
+        s_chunks, m_chunks, q4_chunks, a_chunks = [], [], [], []
+        for s in range(0, N, batch_size):
+            e = min(N, s + batch_size)
+            z = self._rotate_unit(raw_keys[s:e])
+            u_c, ps, pm, a16, p4 = self._quantize_chunk(z)
+            u_canon_out[s:e] = torch.from_numpy(u_c)
+            a_chunks.append(a16)
+            if self.key_bits == 4:
+                q4_chunks.append(p4)
+            else:
+                assert ps is not None
+                s_chunks.append(ps)
+                if self.key_bits == 2 and pm is not None:
+                    m_chunks.append(pm)
+
+        old_n = self.n_entries
+        new_a = np.concatenate(a_chunks, axis=0)
+        new_erased = np.zeros(N, dtype=bool)
+        self.erased_mask = np.concatenate([self.erased_mask, new_erased]) if self.n_entries > 0 else new_erased
+
+        new_q4: np.ndarray | None = None
+        new_s: np.ndarray | None = None
+        new_m: np.ndarray | None = None
+        if self.key_bits == 4:
+            new_q4 = np.concatenate(q4_chunks, axis=0)
+            if self.packed_4bit is None:
+                self.packed_4bit = np.ascontiguousarray(new_q4)
+                self.alpha_f16 = np.ascontiguousarray(new_a)
+            else:
+                assert self.alpha_f16 is not None
+                self.packed_4bit = np.ascontiguousarray(np.concatenate([self.packed_4bit, new_q4], axis=0))
+                self.alpha_f16 = np.ascontiguousarray(np.concatenate([self.alpha_f16, new_a], axis=0))
+            self.n_entries = int(self.packed_4bit.shape[0])
+        else:
+            new_s = np.concatenate(s_chunks, axis=0)
+            if self.key_bits == 2 and m_chunks:
+                new_m = np.concatenate(m_chunks, axis=0)
+            if self.packed_sign is None:
+                self.packed_sign = np.ascontiguousarray(new_s)
+                self.alpha_f16 = np.ascontiguousarray(new_a)
+                if self.key_bits == 2 and new_m is not None:
+                    self.packed_mag = np.ascontiguousarray(new_m)
+            else:
+                assert self.alpha_f16 is not None
+                self.packed_sign = np.ascontiguousarray(np.concatenate([self.packed_sign, new_s], axis=0))
+                self.alpha_f16 = np.ascontiguousarray(np.concatenate([self.alpha_f16, new_a], axis=0))
+                if self.key_bits == 2 and self.packed_mag is not None and new_m is not None:
+                    self.packed_mag = np.ascontiguousarray(np.concatenate([self.packed_mag, new_m], axis=0))
+            self.n_entries = int(self.packed_sign.shape[0])
+
+        self.rebuild_index()
+
+        # Maintain or auto-build IVF-RaBitQ coarse clusters when active on CPU (or explicitly configured).
+        if self.ivf is not None:
+            new_ids = list(range(old_n, self.n_entries))
+            self.ivf.append_delta(
+                new_ids,
+                new_4bit_rows=new_q4 if self.key_bits == 4 else None,
+                new_sign_rows=new_s if self.key_bits != 4 else None,
+                new_mag_rows=new_m if self.key_bits == 2 else None,
+            )
+            if len(self.ivf.delta_ids) > max(8192, self.n_entries // 4):
+                self.rebuild_ivf()
+        elif self._should_auto_build_ivf():
+            self.build_ivf(nlist=self.ivf_nlist if (self.ivf_nlist and self.ivf_nlist > 0) else None, nprobe=self.ivf_nprobe)
+
+        return u_canon_out
+
+    def _should_auto_build_ivf(self) -> bool:
+        if self.ivf_nlist == 0:
+            return False
+        if self.ivf_nlist is not None and self.ivf_nlist > 0:
+            return self.n_entries >= max(16, self.ivf_nlist)
+        return self.device.type == "cpu" and self.n_entries >= self.ivf_min_docs
+
+    def build_ivf(
+        self,
+        nlist: int | None = None,
+        nprobe: int | None = None,
+        n_iter: int = 10,
+    ) -> IVFRaBitQIndex:
+        """Build (or rebuild) the compact rotated-space IVF-RaBitQ coarse cluster index."""
+        n_act = self.n_entries - self._n_erased if self.n_entries > 0 else 0
+        if n_act < 16:
+            raise ValueError(f"IVF-RaBitQ requires at least 16 active documents, got {n_act}")
+        if self.residual_format:
+            k_req = recommended_nlist(n_act) if nlist is None else int(nlist)
+            if not (1 <= k_req <= 65534):
+                raise ValueError(f"nlist must be in [1, 65534], got {k_req}")
+            res = self.rebuild_ivf(nlist=k_req, nprobe=nprobe, n_iter=n_iter)
+            if res is None:
+                raise ValueError("IVF-RaBitQ requires at least 16 active documents.")
+            return res
+        k = recommended_nlist(self.n_entries) if nlist is None else int(nlist)
+        p = (self.ivf_nprobe if self.ivf_nprobe is not None else recommended_nprobe(k)) if nprobe is None else int(nprobe)
+        sign_plane = self._sign_plane_for_hamming()
+        if sign_plane is None and self.key_bits == 4 and self.packed_4bit is not None:
+            sign_plane = self._extract_sign_plane_from_4bit(self.packed_4bit)
+        self.ivf = IVFRaBitQIndex.build(
+            packed_sign=self.packed_sign if self.key_bits != 4 else None,
+            packed_4bit=self.packed_4bit if self.key_bits == 4 else None,
+            packed_mag=self.packed_mag if self.key_bits == 2 else None,
+            sign_plane_u8=sign_plane,
+            erased_mask=self.erased_mask,
+            d_key=self.d_key,
+            nlist=k,
+            nprobe=p,
+            n_iter=n_iter,
+            seed=self.seed,
+            device=str(self.device) if self.device.type == "cuda" else "cpu",
+        )
+        return self.ivf
+
+    def rebuild_ivf(self, nlist: int | None = None, nprobe: int | None = None, n_iter: int = 10) -> IVFRaBitQIndex | None:
+        """Compact IVF clusters from active (`~erased_mask`) rows without renumbering global record IDs."""
+        n_act = self.n_entries - self._n_erased if self.n_entries > 0 else 0
+        if self.n_entries == 0:
+            self.ivf = None
+            return None
+        if self.residual_format:
+            assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
+            if n_act < 16:
+                # Reconstruct surviving residual vectors into beta=0 uncentered form BEFORE dropping centroids!
+                if self.ivf is not None and n_act > 0:
+                    z_rec = self._reconstruct_residual_z()
+                    if self._n_erased > 0:
+                        z_rec[self.erased_mask] = 0.0
+                    ps_n, ex3_n, f1_n, f4_n = _simd_cpu.exrabitq4_quantize_batch(z_rec, key_bits=self.key_bits)
+                    self.packed_sign = ps_n
+                    self.beta_f16 = np.zeros(self.n_entries, dtype=np.float16)
+                    self.f1b_f16 = f1_n
+                    if self.key_bits == 4:
+                        self.packed_ex3 = ex3_n
+                        self.f4b_f16 = f4_n
+                self.ivf = None
+                return None
+
+            prev_k = self.ivf.nlist if self.ivf is not None else None
+            prev_p = self.ivf.nprobe if self.ivf is not None else None
+            if nlist is not None:
+                target_k = min(max(1, int(nlist)), max(1, n_act // 4))
+            elif self.ivf_nlist == 0:
+                target_k = 1
+            elif self.ivf_nlist is not None and self.ivf_nlist > 0:
+                target_k = min(int(self.ivf_nlist), max(1, n_act // 4))
+            elif prev_k is not None and prev_k > 1:
+                target_k = min(prev_k, max(1, n_act // 4))
+            elif n_act >= self.ivf_min_docs:
+                target_k = recommended_nlist(n_act)
+            else:
+                target_k = 1
+
+            # CSR-only fast path is valid ONLY when no delta rows need assignment and cluster count is unchanged
+            if self.ivf is not None and self.ivf.n_delta == 0 and self.ivf.nlist == target_k:
+                if nprobe is not None:
+                    self.ivf.nprobe = min(self.ivf.nlist, max(1, int(nprobe)))
+                self.ivf.rebuild_csr(
+                    self.packed_sign,
+                    erased_mask=self.erased_mask,
+                    beta_f16=self.beta_f16,
+                    f1b_f16=self.f1b_f16,
+                    Q_T_np=self._Q_T_np,
+                    keep_ivf_sign_plane=False,
+                )
+                return self.ivf
+
+            # Full re-clustering from reconstructed rotated unit vectors (compacts delta_ids & rescales nlist)
+            z_rec = self._reconstruct_residual_z()
+            k = target_k
+            if k == 1:
+                p = 1
+            elif nprobe is not None:
+                p = min(k, max(1, int(nprobe)))
+            elif self.ivf_nprobe is not None:
+                p = min(k, max(1, int(self.ivf_nprobe)))
+            elif prev_k is not None and prev_k > 1 and prev_p is not None:
+                p = min(k, max(1, int(prev_p)))
+            else:
+                p = recommended_nprobe(k)
+            if k == 1:
+                act_z = z_rec[~self.erased_mask]
+                cm = act_z.mean(axis=0, dtype=np.float64)
+                cn = float(np.linalg.norm(cm))
+                c0 = (cm / cn).astype(np.float32) if cn > 1e-6 else np.zeros(self.d_key, dtype=np.float32)
+                c16 = np.ascontiguousarray(c0[None, :].astype(np.float16))
+                dc = np.where(self.erased_mask | (cn <= 1e-6), IVF_UNASSIGNED, 0).astype(np.uint16)
+            else:
+                c16, dc = fit_spherical_kmeans(
+                    z=z_rec,
+                    nlist=k,
+                    d_key=self.d_key,
+                    erased_mask=self.erased_mask,
+                    n_iter=n_iter,
+                    seed=self.seed,
+                    device=str(self.device) if self.device.type == "cuda" else "cpu",
+                )
+            c32 = c16.astype(np.float32)
+            has_c = (~self.erased_mask) & (dc < k)
+            beta_new = np.zeros(self.n_entries, dtype=np.float32)
+            r_new = z_rec.copy()
+            if has_c.any():
+                csel = c32[dc[has_c]]
+                bv = np.einsum("ij,ij->i", z_rec[has_c], csel)
+                beta_new[has_c] = bv
+                r_new[has_c] = z_rec[has_c] - bv[:, None] * csel
+            if self._n_erased > 0:
+                r_new[self.erased_mask] = 0.0
+            ps_n, ex3_n, f1_n, f4_n = _simd_cpu.exrabitq4_quantize_batch(r_new, key_bits=self.key_bits)
+            self.packed_sign = ps_n
+            self.beta_f16 = np.clip(beta_new, -65504.0, 65504.0).astype(np.float16)
+            self.f1b_f16 = f1_n
+            if self.key_bits == 4:
+                self.packed_ex3 = ex3_n
+                self.f4b_f16 = f4_n
+            self.ivf = IVFRaBitQIndex(
+                d_key=self.d_key,
+                centroids_f16=c16,
+                doc_clusters=dc,
+                nprobe=p,
+                seed=self.seed,
+                device="cpu",
+            )
+            self.ivf.rebuild_csr(
+                self.packed_sign,
+                erased_mask=self.erased_mask,
+                beta_f16=self.beta_f16,
+                f1b_f16=self.f1b_f16,
+                Q_T_np=self._Q_T_np,
+                keep_ivf_sign_plane=False,
+            )
+            return self.ivf
+        if n_act < 16:
+            self.ivf = None
+            return None
+        prev_k = self.ivf.nlist if self.ivf is not None else None
+        prev_p = self.ivf.nprobe if self.ivf is not None else None
+        k = nlist if nlist is not None else (self.ivf_nlist if (self.ivf_nlist and self.ivf_nlist > 0) else (prev_k or recommended_nlist(n_act)))
+        k = min(k, max(1, n_act // 4))
+        p = nprobe if nprobe is not None else (self.ivf_nprobe if self.ivf_nprobe is not None else (prev_p if prev_p is not None else recommended_nprobe(k)))
+        p = min(p, k)
+        return self.build_ivf(nlist=k, nprobe=p, n_iter=n_iter)
+
+    def _reconstruct_residual_z(self) -> np.ndarray:
+        """Reconstruct approximate unit rotated vectors from residual codes for re-clustering."""
+        assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
+        N = self.n_entries
+        out = np.zeros((N, self.d_key), dtype=np.float32)
+        rb = self.d_key // 8
+        ex4_vals = np.array(
+            [-0.5, -1.5, -2.5, -3.5, -4.5, -5.5, -6.5, -7.5,
+              0.5,  1.5,  2.5,  3.5,  4.5,  5.5,  6.5,  7.5],
+            dtype=np.float32,
+        )
+        dc = self.ivf.doc_clusters if self.ivf is not None else np.full(N, IVF_UNASSIGNED, dtype=np.uint16)
+        c32 = self.ivf.centroids_f32 if self.ivf is not None else np.empty((0, self.d_key), dtype=np.float32)
+        nlist = int(c32.shape[0])
+        for s0 in range(0, N, 16384):
+            s1 = min(N, s0 + 16384)
+            bits = np.unpackbits(self.packed_sign[s0:s1], axis=-1, bitorder="big")[:, : self.d_key]
+            dc_c = dc[s0:s1]
+            has_c = dc_c < nlist
+            betas = self.beta_f16[s0:s1].astype(np.float32)
+            # True residual norm ||r|| = sqrt(max(0, 1 - beta^2)) for assigned rows, 1.0 for unassigned rows
+            r_true_norm = np.where(has_c, np.sqrt(np.maximum(0.0, 1.0 - betas * betas)), 1.0).astype(np.float32)
+            if self.key_bits == 4 and self.packed_ex3 is not None and self.f4b_f16 is not None:
+                p3 = self.packed_ex3[s0:s1].reshape(s1 - s0, rb, 3)
+                b0, b1, b2 = p3[:, :, 0], p3[:, :, 1], p3[:, :, 2]
+                q8 = np.empty((s1 - s0, rb, 8), dtype=np.uint8)
+                q8[:, :, 0] = b0 & 7
+                q8[:, :, 1] = (b0 >> 3) & 7
+                q8[:, :, 2] = ((b0 >> 6) & 3) | ((b1 & 1) << 2)
+                q8[:, :, 3] = (b1 >> 1) & 7
+                q8[:, :, 4] = (b1 >> 4) & 7
+                q8[:, :, 5] = ((b1 >> 7) & 1) | ((b2 & 3) << 1)
+                q8[:, :, 6] = (b2 >> 2) & 7
+                q8[:, :, 7] = (b2 >> 5) & 7
+                r_dir = ex4_vals[(bits << 3) | q8.reshape(s1 - s0, self.d_key)]
+                r_dir_n = np.linalg.norm(r_dir, axis=-1, keepdims=True)
+                has_res = self.f4b_f16[s0:s1].astype(np.float32) > 0.0
+                r_approx = np.where(
+                    (has_res[:, None]) & (r_dir_n > 1e-6),
+                    (r_dir / np.maximum(r_dir_n, 1e-6)) * r_true_norm[:, None],
+                    0.0,
+                ).astype(np.float32)
+            else:
+                r_dir = bits.astype(np.float32) * 2.0 - 1.0
+                has_res = self.f1b_f16[s0:s1].astype(np.float32) > 0.0
+                r_approx = np.where(
+                    has_res[:, None],
+                    r_dir * (r_true_norm[:, None] * self.inv_sqrt_d),
+                    0.0,
+                ).astype(np.float32)
+            if has_c.any():
+                r_approx[has_c] += betas[has_c, None] * c32[dc_c[has_c]]
+            norms = np.linalg.norm(r_approx, axis=-1, keepdims=True)
+            out[s0:s1] = np.where(norms > 1e-6, r_approx / np.maximum(norms, 1e-6), 0.0)
+        if self._n_erased > 0:
+            out[self.erased_mask] = 0.0
+        return out
+
+    @torch.no_grad()
+    def update_row(self, idx: int, new_raw_key: torch.Tensor) -> None:
+        if idx < 0 or idx >= self.n_entries:
+            raise IndexError(f"RaBitQ record_id {idx} out of range [0, {self.n_entries})")
+        if self.residual_format:
+            assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
+            z = self._rotate_unit(new_raw_key.reshape(1, -1))
+            z_norm = float(np.linalg.norm(z[0]))
+            if not (math.isfinite(z_norm) and z_norm >= 1e-6 and bool(np.isfinite(z).all())):
+                z = np.zeros_like(z)
+            ps, ex3, f1, f4 = _simd_cpu.exrabitq4_quantize_batch(z, key_bits=self.key_bits)
+            if bool(self.erased_mask[idx]):
+                self.erased_mask[idx] = False
+                self._n_erased = max(0, self._n_erased - 1)
+            self.packed_sign[idx] = ps[0]
+            self.beta_f16[idx] = np.float16(0.0)
+            self.f1b_f16[idx] = f1[0]
+            if self.key_bits == 4 and self.packed_ex3 is not None and self.f4b_f16 is not None:
+                self.packed_ex3[idx] = ex3[0]
+                self.f4b_f16[idx] = f4[0]
+            if self.ivf is not None:
+                # Zero old CSR/FastScan slot & emptied centroid; route updated row via delta (cid=0xFFFF, beta=0)
+                self.ivf.update_row(idx)
+            return
+        assert self.alpha_f16 is not None
+        z = self._rotate_unit(new_raw_key.reshape(1, -1))
+        _, ps, pm, a16, p4 = self._quantize_chunk(z)
+        if bool(self.erased_mask[idx]):
+            self.erased_mask[idx] = False
+            self._n_erased = max(0, self._n_erased - 1)
+
+        if self.key_bits == 4:
+            assert self.packed_4bit is not None
+            self.packed_4bit[idx] = p4[0]
+            self.alpha_f16[idx] = a16[0]
+            if self._alpha_f32_cpu is not None:
+                self._alpha_f32_cpu[idx] = float(a16[0])
+            if self._cpu_sign_plane is not None:
+                self._cpu_sign_plane[idx] = self._extract_sign_plane_from_4bit(p4)[0]
+                self._bin_index = None
+                self._bin_index_dirty = True
+            if self._packed4_dev is not None and self._inv_scale_dev is not None:
+                self._packed4_dev[idx].copy_(torch.from_numpy(p4[0]).to(self.device))
+                self._inv_scale_dev[idx] = float(a16[0])
+        elif self.key_bits == 2:
+            assert self.packed_sign is not None and self.packed_mag is not None and ps is not None and pm is not None
+            self.packed_sign[idx] = ps[0]
+            self.packed_mag[idx] = pm[0]
+            self.alpha_f16[idx] = a16[0]
+            if self._alpha_f32_cpu is not None:
+                self._alpha_f32_cpu[idx] = float(a16[0])
+            self._bin_index = None
+            self._bin_index_dirty = True
+            if self._packed2_dev is not None and self._inv_scale_dev is not None:
+                sb = np.unpackbits(ps, axis=-1)[:, : self.d_key]
+                mb = np.unpackbits(pm, axis=-1)[:, : self.d_key]
+                c2 = ((sb << 1) | mb).astype(np.uint8)
+                p2 = c2[:, 0::4] | (c2[:, 1::4] << 2) | (c2[:, 2::4] << 4) | (c2[:, 3::4] << 6)
+                c_vec = (sb.astype(np.float32) * 2.0 - 1.0) * np.where(mb > 0, _LM2_C1, _LM2_C0).astype(np.float32)
+                norm = float(np.linalg.norm(c_vec, axis=-1).clip(min=1e-6)[0])
+                a_f = float(a16[0])
+                inv_sc = 0.0 if a_f >= 60000.0 else (1.0 / (norm * max(a_f, 1e-4)))
+                self._packed2_dev[idx].copy_(torch.from_numpy(np.ascontiguousarray(p2[0])).to(self.device))
+                self._inv_scale_dev[idx] = inv_sc
+        else:
+            assert self.packed_sign is not None and ps is not None
+            self.packed_sign[idx] = ps[0]
+            self.alpha_f16[idx] = a16[0]
+            if self._alpha_f32_cpu is not None:
+                self._alpha_f32_cpu[idx] = float(a16[0])
+            self._bin_index = None
+            self._bin_index_dirty = True
+
+        if self.ivf is not None:
+            self.ivf.update_row(idx, new_z_row=z[0])
+
+    @torch.no_grad()
+    def erase_row(self, idx: int) -> None:
+        """Complete GDPR erasure of row `idx`'s semantic vector from CPU arrays, GPU/MPS buffers, and FAISS heap."""
+        if idx < 0 or idx >= self.n_entries:
+            raise IndexError(f"RaBitQ record_id {idx} out of range [0, {self.n_entries})")
+        if not bool(self.erased_mask[idx]):
+            self.erased_mask[idx] = True
+            self._n_erased += 1
+
+        if self.residual_format:
+            assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
+            self.packed_sign[idx].fill(0)
+            self.beta_f16[idx] = np.float16(0.0)
+            self.f1b_f16[idx] = np.float16(0.0)
+            if self.key_bits == 4 and self.packed_ex3 is not None and self.f4b_f16 is not None:
+                self.packed_ex3[idx].fill(0)
+                self.f4b_f16[idx] = np.float16(0.0)
+        else:
+            assert self.alpha_f16 is not None
+            if self.key_bits == 4:
+                assert self.packed_4bit is not None
+                self.packed_4bit[idx].fill(0)
+                self.alpha_f16[idx] = np.float16(0.0)
+                if self._alpha_f32_cpu is not None:
+                    self._alpha_f32_cpu[idx] = 0.0
+                if self._cpu_sign_plane is not None:
+                    self._cpu_sign_plane[idx].fill(0)
+                    self._bin_index = None
+                    self._bin_index_dirty = True
+                if self._packed4_dev is not None and self._inv_scale_dev is not None:
+                    self._packed4_dev[idx].zero_()
+                    self._inv_scale_dev[idx] = 0.0
+            else:
+                assert self.packed_sign is not None
+                self.packed_sign[idx].fill(0)
+                self.alpha_f16[idx] = np.float16(65504.0)
+                if self._alpha_f32_cpu is not None:
+                    self._alpha_f32_cpu[idx] = 65504.0
+                if self.key_bits == 2 and self.packed_mag is not None:
+                    self.packed_mag[idx].fill(0)
+                    if self._packed2_dev is not None and self._inv_scale_dev is not None:
+                        self._packed2_dev[idx].zero_()
+                        self._inv_scale_dev[idx] = 0.0
+                self._bin_index = None
+                self._bin_index_dirty = True
+
+        all_erased = bool(self.n_entries > 0 and self._n_erased >= self.n_entries and self.erased_mask.all())
+        if self.ivf is not None:
+            self.ivf.erase_row(idx, all_erased=all_erased)
+            if all_erased:
+                self.ivf = None
+
+        if all_erased:
+            self.mu_key.zero_()
+            self.pcs_key.zero_()
+            self._mu_np.fill(0.0)
+            self._pcs_np.fill(0.0)
+            self._has_abtt_flag = False
+            if self._mu_dev is not None:
+                self._mu_dev.zero_()
+            if self._pcs_dev is not None:
+                self._pcs_dev.zero_()
+
+    def _sign_plane_for_hamming(self) -> np.ndarray | None:
+        if self.key_bits in (1, 2):
+            return self.packed_sign
+        if self.device.type == "cpu" and self.key_bits == 4:
+            return self._cpu_sign_plane
+        return None
+
+    def _ensure_bin_index(self) -> None:
+        if self.n_entries == 0 or _simd_cpu.HAS_NATIVE_SIMD:
+            self._bin_index = None
+            self._bin_index_dirty = False
+            return
+        sign_src = self._sign_plane_for_hamming()
+        if sign_src is not None and HAS_FAISS:
+            if self._bin_index is None or self._bin_index_dirty or self._bin_index.ntotal != self.n_entries:
+                idx = faiss.IndexBinaryFlat(self.d_key)
+                idx.add(sign_src)
+                self._bin_index = idx
+                self._bin_index_dirty = False
+        else:
+            self._bin_index = None
+            self._bin_index_dirty = False
+
+    def rebuild_index(self) -> None:
+        self._bin_index_dirty = True
+        self._sync_device_index()
+        self._ensure_bin_index()
+
+    def memory_bytes(self) -> int:
+        ivf_b = self.ivf.disk_bytes() if self.ivf is not None else 0
+        if self.residual_format:
+            if self.packed_sign is None or self.beta_f16 is None or self.f1b_f16 is None:
+                return ivf_b
+            tot = int(self.packed_sign.nbytes + self.beta_f16.nbytes + self.f1b_f16.nbytes) + ivf_b
+            if self.key_bits == 4 and self.packed_ex3 is not None and self.f4b_f16 is not None:
+                tot += int(self.packed_ex3.nbytes + self.f4b_f16.nbytes)
+            return tot
+        if self.alpha_f16 is None:
+            return 0
+        if self.key_bits == 4 and self.packed_4bit is not None:
+            return int(self.packed_4bit.nbytes + self.alpha_f16.nbytes) + ivf_b
+        if self.packed_sign is None:
+            return ivf_b
+        tot = int(self.packed_sign.nbytes) + int(self.alpha_f16.nbytes) + ivf_b
+        if self.key_bits == 2 and self.packed_mag is not None:
+            tot += int(self.packed_mag.nbytes)
+        return tot
+
+    def get_canonical_anchors(self, idxs: np.ndarray) -> torch.Tensor:
+        shape = idxs.shape
+        flat = np.clip(idxs.reshape(-1), 0, max(0, self.n_entries - 1))
+        if (not self.residual_format) and self.key_bits == 4:
+            assert self.packed_4bit is not None
+            p = self.packed_4bit[flat]
+            lo = (p & 15) >= 8
+            hi = (p >> 4) >= 8
+            sgn = np.empty((flat.shape[0], self.d_key), dtype=np.float32)
+            sgn[:, 0::2] = np.where(lo, 1.0, -1.0)
+            sgn[:, 1::2] = np.where(hi, 1.0, -1.0)
+            return torch.from_numpy((sgn * self.inv_sqrt_d).reshape(*shape, self.d_key))
+        assert self.packed_sign is not None
+        bits = np.unpackbits(self.packed_sign[flat], axis=-1)[:, : self.d_key]
+        u = ((bits.astype(np.float32) * 2.0 - 1.0) * self.inv_sqrt_d).reshape(*shape, self.d_key)
+        return torch.from_numpy(u)
+
+    def _combine_active_mask(
+        self,
+        active_mask: np.ndarray | torch.Tensor | None = None,
+        tombstones: set[int] | None = None,
+    ) -> np.ndarray | None:
+        has_erased = self._n_erased > 0
+        if active_mask is None and not tombstones and not has_erased:
+            return None
+        if active_mask is not None:
+            m = (
+                active_mask.detach().cpu().numpy().astype(bool).copy()
+                if isinstance(active_mask, torch.Tensor)
+                else np.asarray(active_mask, dtype=bool).copy()
+            )
+            if m.shape != (self.n_entries,):
+                raise ValueError(f"active_mask shape {m.shape} != ({self.n_entries},)")
+        else:
+            m = np.ones(self.n_entries, dtype=bool)
+        if has_erased:
+            m &= ~self.erased_mask
+        if tombstones:
+            for tid in tombstones:
+                if 0 <= tid < self.n_entries:
+                    m[tid] = False
+        return m
+
+    def _score_candidates_rotated(
+        self, z_q: np.ndarray, cand_idxs: np.ndarray, *, return_anchors: bool = True
+    ) -> tuple[np.ndarray, np.ndarray]:
+        B, K = cand_idxs.shape
+        if self.residual_format:
+            assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
+            fres = self.f4b_f16 if (self.key_bits == 4 and self.f4b_f16 is not None) else self.f1b_f16
+            ex3 = self.packed_ex3 if self.key_bits == 4 else None
+            dc = (
+                self.ivf.doc_clusters
+                if self.ivf is not None
+                else np.full(self.n_entries, IVF_UNASSIGNED, dtype=np.uint16)
+            )
+            cents = (
+                self.ivf.centroids_f32
+                if self.ivf is not None
+                else np.empty((0, self.d_key), dtype=np.float32)
+            )
+            em = self.erased_mask if self._n_erased > 0 else None
+            out_sc = np.empty((B, K), dtype=np.float32)
+            for qi in range(B):
+                out_sc[qi] = _simd_cpu.exrabitq_score_candidates(
+                    self.packed_sign, ex3, self.beta_f16, fres, dc, cents, z_q[qi], cand_idxs[qi], erased_mask=em
+                )
+            if return_anchors:
+                safe = np.clip(cand_idxs.reshape(-1), 0, max(0, self.n_entries - 1))
+                bits = np.unpackbits(self.packed_sign[safe], axis=-1)[:, : self.d_key]
+                u_canon = ((bits.astype(np.float32) * 2.0 - 1.0) * self.inv_sqrt_d).reshape(B, K, self.d_key)
+            else:
+                u_canon = np.empty((0, 0, 0), dtype=np.float32)
+            return out_sc, u_canon
+
+        assert self.alpha_f16 is not None
+        valid = (cand_idxs >= 0) & (cand_idxs < self.n_entries)
+        safe = np.where(valid, cand_idxs, 0)
+        if self._n_erased > 0 and self.erased_mask.size == self.n_entries:
+            valid = valid & (~self.erased_mask[safe])
+        flat = safe.reshape(-1)
+
+        if self.key_bits == 4:
+            assert self.packed_4bit is not None
+            if _simd_cpu.HAS_NATIVE_SIMD:
+                alpha_f32 = (
+                    self._alpha_f32_cpu
+                    if self._alpha_f32_cpu is not None and self._alpha_f32_cpu.shape[0] == self.n_entries
+                    else self.alpha_f16.astype(np.float32)
+                )
+                em = self.erased_mask if (self.erased_mask.size == self.n_entries and self.erased_mask.any()) else None
+                out_sc = np.empty((B, K), dtype=np.float32)
+                for qi in range(B):
+                    out_sc[qi] = _simd_cpu.rabitq4_score_candidates(
+                        self.packed_4bit, alpha_f32, z_q[qi], cand_idxs[qi], self.lim4, erased_mask=em
+                    )
+                if return_anchors:
+                    p = self.packed_4bit[flat]
+                    q_lo = p & 15
+                    q_hi = p >> 4
+                    sgn = np.empty((flat.shape[0], self.d_key), dtype=np.float32)
+                    sgn[:, 0::2] = np.where(q_lo >= 8, 1.0, -1.0)
+                    sgn[:, 1::2] = np.where(q_hi >= 8, 1.0, -1.0)
+                    u_canon = (sgn * self.inv_sqrt_d).reshape(B, K, self.d_key)
+                else:
+                    u_canon = np.empty((0, 0, 0), dtype=np.float32)
+                return out_sc, u_canon
+
+            p = self.packed_4bit[flat]
+            q_lo = p & 15
+            q_hi = p >> 4
+            # Algebraic linear 4-bit dot product: levels4[q] = (lim4/8)*q - (15/16)*lim4 (exact, zero LUT/interleave!)
+            scale_q = np.float32(self.lim4 / 8.0)
+            bias_q = np.float32(0.9375 * self.lim4)
+            inv_sc = self.alpha_f16[safe].astype(np.float32)
+            if B == 1:
+                zq0 = z_q[0]
+                dot_q = (
+                    q_lo.astype(np.float32) @ zq0[0::2]
+                    + q_hi.astype(np.float32) @ zq0[1::2]
+                )
+                s_sem = ((dot_q * scale_q - bias_q * np.float32(zq0.sum())) * inv_sc[0])[None, :]
+            else:
+                q_lo_b = q_lo.reshape(B, K, -1).astype(np.float32)
+                q_hi_b = q_hi.reshape(B, K, -1).astype(np.float32)
+                dot_q = (
+                    np.einsum("bkd,bd->bk", q_lo_b, z_q[:, 0::2])
+                    + np.einsum("bkd,bd->bk", q_hi_b, z_q[:, 1::2])
+                )
+                s_sem = (dot_q * scale_q - bias_q * z_q.sum(axis=-1, keepdims=True)) * inv_sc
+            if return_anchors:
+                sgn = np.empty((flat.shape[0], self.d_key), dtype=np.float32)
+                sgn[:, 0::2] = np.where(q_lo >= 8, 1.0, -1.0)
+                sgn[:, 1::2] = np.where(q_hi >= 8, 1.0, -1.0)
+                u_canon = (sgn * self.inv_sqrt_d).reshape(B, K, self.d_key)
+            else:
+                u_canon = np.empty((0, 0, 0), dtype=np.float32)
+            return np.where(valid, s_sem, -1e9).astype(np.float32), u_canon
+
+        assert self.packed_sign is not None
+        if self.key_bits == 1 and (not return_anchors) and _simd_cpu.HAS_NATIVE_SIMD:
+            alpha_f32 = (
+                self._alpha_f32_cpu
+                if self._alpha_f32_cpu is not None and self._alpha_f32_cpu.shape[0] == self.n_entries
+                else self.alpha_f16.astype(np.float32)
+            )
+            em = self.erased_mask if (self.erased_mask.size == self.n_entries and self.erased_mask.any()) else None
+            out_sc = np.empty((B, K), dtype=np.float32)
+            for qi in range(B):
+                out_sc[qi] = _simd_cpu.rabitq1_score_candidates(
+                    self.packed_sign, alpha_f32, z_q[qi], cand_idxs[qi], erased_mask=em
+                )
+            return out_sc, np.empty((0, 0, 0), dtype=np.float32)
+
+        s_bits = np.unpackbits(self.packed_sign[flat], axis=-1)[:, : self.d_key]
+        sgn = s_bits.astype(np.float32) * 2.0 - 1.0
+        u_canon = (sgn * self.inv_sqrt_d).reshape(B, K, self.d_key)
+        if self.key_bits == 1:
+            c_hat = u_canon
+        else:
+            assert self.packed_mag is not None
+            m_bits = np.unpackbits(self.packed_mag[flat], axis=-1)[:, : self.d_key]
+            c_vec = sgn * np.where(m_bits > 0, _LM2_C1, _LM2_C0).astype(np.float32)
+            c_hat = (c_vec / np.linalg.norm(c_vec, axis=-1, keepdims=True).clip(min=1e-6)).reshape(B, K, self.d_key)
+        alphas = self.alpha_f16[safe].astype(np.float32)
+        s_sem = np.where(alphas >= 60000.0, 0.0, np.einsum("bd,bkd->bk", z_q, c_hat) / np.clip(alphas, 1e-4, None))
+        return np.where(valid, s_sem, -1e9).astype(np.float32), u_canon
+
+    def score_candidates(
+        self,
+        raw_keys: torch.Tensor,
+        cand_idxs: np.ndarray,
+        z_q: np.ndarray | None = None,
+        *,
+        return_anchors: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        zq = self._rotate_unit(raw_keys) if z_q is None else z_q
+        return self._score_candidates_rotated(zq, cand_idxs, return_anchors=return_anchors)
+
+    def _hamming_dists_np(self, db_u8: np.ndarray, q_u8_1d: np.ndarray) -> np.ndarray:
+        """Hardware-accelerated uint64 popcount Hamming distance (~8x faster than byte LUT)."""
+        if hasattr(np, "bitwise_count"):
+            if db_u8.shape[1] % 8 == 0 and db_u8.flags.c_contiguous:
+                db64 = db_u8.view(np.uint64)
+                q64 = np.ascontiguousarray(q_u8_1d).view(np.uint64)
+                return np.bitwise_count(np.bitwise_xor(db64, q64[None, :])).sum(axis=-1, dtype=np.uint16)
+            return np.bitwise_count(np.bitwise_xor(db_u8, q_u8_1d[None, :])).sum(axis=-1, dtype=np.uint16)
+        return self._popcnt_lut[np.bitwise_xor(db_u8, q_u8_1d[None, :])].sum(axis=-1)
+
+    def _coarse_hamming(
+        self,
+        q_packed: np.ndarray,
+        k_cand: int,
+        active_mask: np.ndarray | None = None,
+        *,
+        z_q: np.ndarray | None = None,
+        exact: bool = False,
+    ) -> np.ndarray:
+        sign_src = self._sign_plane_for_hamming()
+        assert sign_src is not None
+        B = q_packed.shape[0]
+        k_use = min(int(k_cand), self.n_entries)
+        if k_use <= 0:
+            return np.full((B, max(0, int(k_cand))), -1, dtype=np.int64)
+
+        # Path 1: IVF-RaBitQ coarse cluster slices + native C SIMD (or NumPy fallback) on CPU
+        use_ivf = (
+            (not exact)
+            and self.device.type == "cpu"
+            and self.ivf is not None
+            and self.ivf.ivf_sign_plane is not None
+            and self.ivf.doc_ids is not None
+            and z_q is not None
+        )
+        n_active_mask: int | None = None
+        if active_mask is not None:
+            n_active_mask = int(np.count_nonzero(active_mask))
+            if n_active_mask == 0:
+                return np.full((B, k_cand), -1, dtype=np.int64)
+            if n_active_mask <= 4096:
+                use_ivf = False
+
+        if use_ivf and self.ivf is not None:
+            assert self.ivf.ivf_sign_plane is not None and self.ivf.doc_ids is not None
+            out = np.full((B, k_cand), -1, dtype=np.int64)
+            delta_cache_db: np.ndarray | None = None
+            delta_cache_len = -1
+            for qi in range(B):
+                starts, ends, delta_i32 = self.ivf.get_probe_slices(z_q[qi])
+                do_fb = False
+                if active_mask is not None:
+                    do_fb, _ = self.ivf.should_fallback_exact(
+                        starts, ends, delta_i32, k_cand=k_use, active_mask=active_mask, n_active=n_active_mask
+                    )
+                if do_fb:
+                    _, idxs_q = _simd_cpu.hamming_scan_topk(sign_src, q_packed[qi], k_use, active_mask=active_mask)
+                else:
+                    if delta_i32.size > 0:
+                        if delta_cache_db is None or delta_cache_len != int(delta_i32.size):
+                            delta_cache_db = np.ascontiguousarray(sign_src[delta_i32], dtype=np.uint8)
+                            delta_cache_len = int(delta_i32.size)
+                        d_db = delta_cache_db
+                        d_ids = delta_i32
+                    else:
+                        d_db = None
+                        d_ids = None
+                    _, idxs_q = _simd_cpu.hamming_scan_slices_topk(
+                        self.ivf.ivf_sign_plane,
+                        self.ivf.doc_ids,
+                        starts,
+                        ends,
+                        q_packed[qi],
+                        k_use,
+                        delta_db_u8=d_db,
+                        delta_doc_ids_i32=d_ids,
+                        active_mask=active_mask,
+                    )
+                take = min(k_cand, int(idxs_q.shape[0]))
+                if take > 0:
+                    out[qi, :take] = idxs_q[:take]
+            return out
+
+        # Path 2: Native zero-allocation C SIMD full Hamming scan (AVX-512 / AVX2 / ARM64 NEON)
+        if _simd_cpu.HAS_NATIVE_SIMD:
+            out = np.full((B, k_cand), -1, dtype=np.int64)
+            for qi in range(B):
+                _, idxs_q = _simd_cpu.hamming_scan_topk(sign_src, q_packed[qi], k_use, active_mask=active_mask)
+                take = min(k_cand, int(idxs_q.shape[0]))
+                if take > 0:
+                    out[qi, :take] = idxs_q[:take]
+            return out
+
+        # Path 3: Fallback when C SIMD extension is disabled (FAISS binary flat or NumPy bitwise_count)
+        self._ensure_bin_index()
+        if active_mask is None and self._bin_index is not None:
+            _, idxs = self._bin_index.search(q_packed, k_cand)
+            return idxs.astype(np.int64)
+
+        if active_mask is not None and self._bin_index is not None:
+            n_active = n_active_mask if n_active_mask is not None else int(active_mask.sum())
+            if n_active >= int(0.4 * self.n_entries):
+                k_try = min(self.n_entries, max(k_cand * 3, k_cand + 64))
+                _, raw_idxs = self._bin_index.search(q_packed, k_try)
+                out = np.full((B, k_cand), -1, dtype=np.int64)
+                all_filled = True
+                k_need = min(k_cand, n_active)
+                for qi in range(B):
+                    kept = [int(i) for i in raw_idxs[qi] if 0 <= int(i) < self.n_entries and bool(active_mask[int(i)])]
+                    if len(kept) < k_need:
+                        all_filled = False
+                        break
+                    out[qi, :k_need] = kept[:k_need]
+                if all_filled:
+                    return out
+
+        if active_mask is not None:
+            act_ids = np.flatnonzero(active_mask)
+            if len(act_ids) == 0:
+                return np.full((B, k_cand), -1, dtype=np.int64)
+            sub_packed = np.ascontiguousarray(sign_src[act_ids])
+            k_take = min(k_cand, len(act_ids))
+            out = np.full((B, k_cand), -1, dtype=np.int64)
+            for qi in range(B):
+                dists = self._hamming_dists_np(sub_packed, q_packed[qi])
+                if k_take < len(act_ids):
+                    part = np.argpartition(dists, k_take)[:k_take]
+                    chosen = part[np.argsort(dists[part])]
+                else:
+                    chosen = np.argsort(dists)[:k_take]
+                out[qi, :k_take] = act_ids[chosen]
+            return out
+
+        k_take = min(k_cand, self.n_entries)
+        out = np.full((B, k_cand), -1, dtype=np.int64)
+        for qi in range(B):
+            dists = self._hamming_dists_np(sign_src, q_packed[qi])
+            if k_take < self.n_entries:
+                part = np.argpartition(dists, k_take)[:k_take]
+                out[qi, :k_take] = part[np.argsort(dists[part])]
+            else:
+                out[qi, :k_take] = np.argsort(dists)[:k_take]
+        return out
+
+    @torch.no_grad()
+    def search_asymmetric(
+        self,
+        raw_keys: torch.Tensor,
+        topk: int = 2,
+        z_q: np.ndarray | None = None,
+        active_mask: np.ndarray | torch.Tensor | None = None,
+        *,
+        exact: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        assert self.n_entries > 0
+        if z_q is not None:
+            z_q = np.asarray(z_q, dtype=np.float32)
+            if z_q.ndim == 1:
+                z_q = z_q[None, :]
+            elif z_q.ndim != 2:
+                raise ValueError(f"z_q must be 1D or 2D, got shape {z_q.shape}")
+            B = int(z_q.shape[0])
+        else:
+            if isinstance(raw_keys, torch.Tensor):
+                if raw_keys.ndim == 1:
+                    raw_keys = raw_keys.unsqueeze(0)
+                elif raw_keys.ndim != 2:
+                    raise ValueError(f"raw_keys must be 1D or 2D, got shape {tuple(raw_keys.shape)}")
+                B = int(raw_keys.shape[0])
+            else:
+                rk = np.asarray(raw_keys, dtype=np.float32)
+                if rk.ndim == 1:
+                    rk = rk[None, :]
+                elif rk.ndim != 2:
+                    raise ValueError(f"raw_keys must be 1D or 2D, got shape {rk.shape}")
+                raw_keys = rk  # type: ignore[assignment]
+                B = int(rk.shape[0])
+        k_out = min(topk, self.n_entries)
+        eff_mask = self._combine_active_mask(active_mask=active_mask)
+        if eff_mask is not None and not eff_mask.any():
+            return np.full((B, k_out), -1e9, dtype=np.float32), np.full((B, k_out), -1, dtype=np.int64)
+
+        # Orthogonal Residual IVF-ExRaBitQ (1b or 1b+3b) + 32-vector FastScan path
+        if self.residual_format:
+            assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
+            zq = self._rotate_unit(raw_keys) if z_q is None else z_q
+            n_act_mask = int(np.count_nonzero(eff_mask)) if eff_mask is not None else self.n_entries
+            use_fastscan = (
+                (not exact)
+                and self.ivf is not None
+                and self.ivf.fastscan_blocks is not None
+                and self.ivf.cluster_blk_starts is not None
+                and self.ivf.offsets is not None
+                and self.ivf.doc_ids is not None
+                and self.ivf.ivf_beta_f16 is not None
+                and self.ivf.ivf_f1b_f16 is not None
+                and self.n_entries > 512
+                and (eff_mask is None or n_act_mask > 2048)
+            )
+            out_s = np.full((B, k_out), -1e9, dtype=np.float32)
+            out_i = np.full((B, k_out), -1, dtype=np.int64)
+            k_cand = min(self.n_entries, max(256, topk * 8, self.rerank_k))
+
+            if use_fastscan and self.ivf is not None:
+                assert (
+                    self.ivf.fastscan_blocks is not None
+                    and self.ivf.cluster_blk_starts is not None
+                    and self.ivf.offsets is not None
+                    and self.ivf.doc_ids is not None
+                    and self.ivf.ivf_beta_f16 is not None
+                    and self.ivf.ivf_f1b_f16 is not None
+                )
+                delta_i32 = (
+                    np.ascontiguousarray(self.ivf.delta_ids, dtype=np.int32)
+                    if self.ivf.delta_ids
+                    else np.empty(0, dtype=np.int32)
+                )
+                d_sign = np.ascontiguousarray(self.packed_sign[delta_i32], dtype=np.uint8) if delta_i32.size > 0 else None
+                d_beta = np.ascontiguousarray(self.beta_f16[delta_i32], dtype=np.float16) if delta_i32.size > 0 else None
+                d_f1b = np.ascontiguousarray(self.f1b_f16[delta_i32], dtype=np.float16) if delta_i32.size > 0 else None
+
+                for qi in range(B):
+                    if self.ivf.nlist == 1:
+                        cids = np.array([0], dtype=np.int32) if not bool(self.ivf.dead_cluster_mask[0]) else np.empty(0, dtype=np.int32)
+                        cdots = np.array([float(self.ivf.centroids_f32[0] @ zq[qi])], dtype=np.float32) if cids.size else np.empty(0, dtype=np.float32)
+                    else:
+                        cids_64 = self.ivf.probe_clusters(zq[qi])
+                        cids = cids_64.astype(np.int32, copy=False)
+                        cdots = (self.ivf.centroids_f32[cids] @ zq[qi]).astype(np.float32) if cids.size else np.empty(0, dtype=np.float32)
+                    starts = self.ivf.offsets[cids] if cids.size else np.empty(0, dtype=np.int64)
+                    ends = self.ivf.offsets[cids + 1] if cids.size else np.empty(0, dtype=np.int64)
+                    do_fb = False
+                    if eff_mask is not None:
+                        do_fb, _ = self.ivf.should_fallback_exact(
+                            starts, ends, delta_i32, k_cand=k_cand, active_mask=eff_mask, n_active=n_act_mask
+                        )
+                    if do_fb:
+                        act_ids = np.flatnonzero(eff_mask).astype(np.int64)
+                        sc_all, _ = self._score_candidates_rotated(zq[qi : qi + 1], act_ids[None, :], return_anchors=False)
+                        sc_row = sc_all[0]
+                        cand_row = act_ids
+                    else:
+                        bstarts = self.ivf.cluster_blk_starts[cids] if cids.size else np.empty(0, dtype=np.int64)
+                        _, cand_row = _simd_cpu.fastscan_ivf_residual_topk(
+                            self.ivf.fastscan_blocks,
+                            bstarts,
+                            starts,
+                            ends,
+                            cids,
+                            cdots,
+                            self.ivf.doc_ids,
+                            self.ivf.ivf_beta_f16,
+                            self.ivf.ivf_f1b_f16,
+                            self.ivf.centroids_f32,
+                            zq[qi],
+                            k_cand,
+                            delta_sign_u8=d_sign,
+                            delta_beta_f16=d_beta,
+                            delta_f1b_f16=d_f1b,
+                            delta_ids_i32=delta_i32 if delta_i32.size > 0 else None,
+                            active_mask=eff_mask,
+                        )
+                        if cand_row.size == 0:
+                            continue
+                        sc_all, _ = self._score_candidates_rotated(zq[qi : qi + 1], cand_row[None, :], return_anchors=False)
+                        sc_row = sc_all[0]
+                    k_take = min(k_out, int(cand_row.shape[0]))
+                    if k_take > 0:
+                        ord_q = np.lexsort((cand_row, -sc_row))[:k_take]
+                        out_s[qi, :k_take] = sc_row[ord_q]
+                        out_i[qi, :k_take] = cand_row[ord_q]
+            else:
+                act_ids = np.flatnonzero(eff_mask).astype(np.int64) if eff_mask is not None else np.arange(self.n_entries, dtype=np.int64)
+                if act_ids.size > 0:
+                    cands_b = np.broadcast_to(act_ids[None, :], (B, act_ids.shape[0])).copy()
+                    sc_b, _ = self._score_candidates_rotated(zq, cands_b, return_anchors=False)
+                    k_take = min(k_out, int(act_ids.shape[0]))
+                    for qi in range(B):
+                        ord_q = np.lexsort((act_ids, -sc_b[qi]))[:k_take]
+                        out_s[qi, :k_take] = sc_b[qi, ord_q]
+                        out_i[qi, :k_take] = act_ids[ord_q]
+
+            bad = (~np.isfinite(out_s)) | (out_s <= -1e8)
+            out_i = np.where(bad, -1, out_i)
+            out_s = np.where(bad, -1e9, out_s)
+            return out_s, out_i
+
+        # Small-N CPU legacy 4-bit: route directly to C SIMD exact scan (avoids PyTorch 0.4ms overhead!)
+        if (
+            self.device.type == "cpu"
+            and self.key_bits == 4
+            and _simd_cpu.HAS_NATIVE_SIMD
+            and self.n_entries <= 4096
+            and self.packed_4bit is not None
+        ):
+            zq = self._rotate_unit(raw_keys) if z_q is None else z_q
+            act_ids = np.flatnonzero(eff_mask).astype(np.int64) if eff_mask is not None else np.arange(self.n_entries, dtype=np.int64)
+            cands_b = np.broadcast_to(act_ids[None, :], (B, act_ids.shape[0])).copy()
+            sims_cand, _ = self._score_candidates_rotated(zq, cands_b, return_anchors=False)
+            k_take = min(k_out, int(act_ids.shape[0]))
+            out_s = np.full((B, k_out), -1e9, dtype=np.float32)
+            out_i = np.full((B, k_out), -1, dtype=np.int64)
+            for qi in range(B):
+                ord_q = np.lexsort((act_ids, -sims_cand[qi]))[:k_take]
+                out_s[qi, :k_take] = sims_cand[qi, ord_q]
+                out_i[qi, :k_take] = act_ids[ord_q]
+            bad = (~np.isfinite(out_s)) | (out_s <= -1e8)
+            out_i = np.where(bad, -1, out_i)
+            out_s = np.where(bad, -1e9, out_s)
+            return out_s, out_i
+
+        # Fast 2-stage CPU 4-bit RaBitQ (sign-plane Hamming top-2048 -> exact 4-bit SGEMV, 0 B extra disk!)
+        if (
+            self.device.type == "cpu"
+            and self.key_bits == 4
+            and not exact
+            and (self.n_entries > 4096 or self.ivf is not None)
+            and self._cpu_sign_plane is not None
+        ):
+            zq = self._rotate_unit(raw_keys) if z_q is None else z_q
+            k_cand = min(self.n_entries, max(2048, topk * 16, self.rerank_k))
+            if eff_mask is not None:
+                act_ids = np.flatnonzero(eff_mask)
+                if len(act_ids) <= k_cand:
+                    cand_idxs = np.broadcast_to(act_ids[None, :], (B, len(act_ids))).copy()
+                else:
+                    q_packed = np.ascontiguousarray(np.packbits((zq >= 0.0).astype(np.uint8), axis=-1))
+                    cand_idxs = self._coarse_hamming(q_packed, k_cand, active_mask=eff_mask, z_q=zq, exact=False)
+            else:
+                q_packed = np.ascontiguousarray(np.packbits((zq >= 0.0).astype(np.uint8), axis=-1))
+                cand_idxs = self._coarse_hamming(q_packed, k_cand, active_mask=None, z_q=zq, exact=False)
+            sims_cand, _ = self._score_candidates_rotated(zq, cand_idxs, return_anchors=False)
+            k_take = min(k_out, cand_idxs.shape[1])
+            out_s = np.full((B, k_out), -1e9, dtype=np.float32)
+            out_i = np.full((B, k_out), -1, dtype=np.int64)
+            for qi in range(B):
+                sc_row = sims_cand[qi]
+                if k_take < sc_row.shape[0]:
+                    part = np.argpartition(-sc_row, k_take - 1)[:k_take]
+                    ord_q = part[np.argsort(-sc_row[part])]
+                else:
+                    ord_q = np.argsort(-sc_row)[:k_take]
+                out_s[qi, :k_take] = sc_row[ord_q]
+                out_i[qi, :k_take] = cand_idxs[qi, ord_q]
+            bad = (~np.isfinite(out_s)) | (out_s <= -1e8)
+            out_i = np.where(bad, -1, out_i)
+            out_s = np.where(bad, -1e9, out_s)
+            return out_s, out_i
+
+        if self.key_bits == 4 and self._packed4_dev is not None and self._inv_scale_dev is not None:
+            zq_t = torch.from_numpy(z_q).to(self.device) if z_q is not None else self._rotate_unit_dev(raw_keys)
+            mask_t = torch.from_numpy(eff_mask).to(self.device) if eff_mask is not None else None
+            scores = rabitq4_asymmetric_scan(zq_t, self._packed4_dev, self._inv_scale_dev, self.lim4, active_mask=mask_t)
+            vals, idxs = torch.topk(scores, k=k_out, dim=-1, largest=True)
+            v_np = vals.cpu().numpy().astype(np.float32)
+            i_np = idxs.cpu().numpy().astype(np.int64)
+            bad = (~np.isfinite(v_np)) | (v_np <= -1e8)
+            i_np = np.where(bad, -1, i_np)
+            v_np = np.where(bad, -1e9, v_np)
+            return v_np, i_np
+
+        if (
+            self.device.type in ("cuda", "mps")
+            and self.key_bits == 2
+            and self._packed2_dev is not None
+            and self._lut2_byte_dev is not None
+            and self._inv_scale_dev is not None
+        ):
+            sdtype = self._scan_dtype()
+            zq_g = torch.from_numpy(z_q).to(self.device) if z_q is not None else self._rotate_unit_dev(raw_keys)
+            zb = zq_g.to(sdtype)
+            scores = torch.empty((B, self.n_entries), device=self.device, dtype=torch.float32)
+            chunk_n = 25000 if self.device.type == "cuda" else 16384
+            for s0 in range(0, self.n_entries, chunk_n):
+                s1 = min(self.n_entries, s0 + chunk_n)
+                unp = self._lut2_byte_dev[self._packed2_dev[s0:s1].long()].reshape(s1 - s0, self.d_key)
+                scores[:, s0:s1] = (zb @ unp.T).float() * self._inv_scale_dev[s0:s1].unsqueeze(0)
+            if eff_mask is not None:
+                m_t = torch.from_numpy(eff_mask).to(self.device)
+                scores.masked_fill_(~m_t.unsqueeze(0), -1e9)
+            vals, idxs = torch.topk(scores, k=k_out, dim=-1, largest=True)
+            v_np = vals.cpu().numpy().astype(np.float32)
+            i_np = idxs.cpu().numpy().astype(np.int64)
+            bad = (~np.isfinite(v_np)) | (v_np <= -1e8)
+            i_np = np.where(bad, -1, i_np)
+            v_np = np.where(bad, -1e9, v_np)
+            return v_np, i_np
+
+        zq = self._rotate_unit(raw_keys) if z_q is None else z_q
+        q_packed = np.ascontiguousarray(np.packbits((zq >= 0.0).astype(np.uint8), axis=-1))
+        k_cand = min(max(self.rerank_k, topk), self.n_entries)
+        cand_idxs = self._coarse_hamming(q_packed, k_cand, active_mask=eff_mask, z_q=zq, exact=exact)
+        sims_cand, _ = self._score_candidates_rotated(zq, cand_idxs, return_anchors=False)
+        order = np.argsort(-sims_cand, axis=-1)[:, :k_out]
+        row_i = np.arange(cand_idxs.shape[0])[:, None]
+        out_s = sims_cand[row_i, order].astype(np.float32)
+        out_i = cand_idxs[row_i, order].astype(np.int64)
+        bad = (~np.isfinite(out_s)) | (out_s <= -1e8)
+        out_i = np.where(bad, -1, out_i)
+        out_s = np.where(bad, -1e9, out_s)
+        return out_s, out_i
+
+    def calibrate_conformal(
+        self,
+        raw_keys_all: torch.Tensor,
+        seed: int = 42,
+        q_hi: float = 0.99,
+        q_gap: float = 0.98,
+        start_id: int = 0,
+    ) -> dict[str, float]:
+        """Strictly unsupervised spherical-midpoint conformal peak-margin calibration over active rows."""
+        start = int(start_id)
+        batch_n = int(raw_keys_all.shape[0])
+        end = min(self.n_entries, start + batch_n)
+        if start < 0 or end - start < 8:
+            return {"tau_hi": self.tau_hi, "tau_lo": self.tau_lo, "delta_gap": self.delta_gap}
+        local_active = np.flatnonzero(~self.erased_mask[start:end])
+        n_act = len(local_active)
+        if n_act < 8:
+            return {"tau_hi": self.tau_hi, "tau_lo": self.tau_lo, "delta_gap": self.delta_gap}
+
+        rng = np.random.default_rng(seed)
+        m = min(1000, n_act)
+        pos_a = rng.choice(n_act, size=m, replace=False)
+        pos_b = rng.choice(n_act, size=m, replace=False)
+        same = pos_a == pos_b
+        pos_b[same] = (pos_b[same] + 1) % n_act
+        loc_a = local_active[pos_a]
+        loc_b = local_active[pos_b]
+
+        k_mid = raw_keys_all[loc_a].float() + raw_keys_all[loc_b].float()
+        sims_l, idxs_l = [], []
+        k_top = min(6, n_act)
+        for q0 in range(0, m, 128):
+            s_c, i_c = self.search_asymmetric(k_mid[q0 : q0 + 128], topk=k_top, exact=True)
+            sims_l.append(s_c)
+            idxs_l.append(i_c)
+        sims = np.concatenate(sims_l, axis=0)
+        idxs = np.concatenate(idxs_l, axis=0)
+
+        d1_l, gap_l = [], []
+        for r in range(m):
+            a_i, b_i = start + int(loc_a[r]), start + int(loc_b[r])
+            vals = [float(sims[r, c]) for c in range(sims.shape[1]) if int(idxs[r, c]) not in (a_i, b_i, -1)]
+            if len(vals) >= 2:
+                d1_l.append(vals[0])
+                gap_l.append(vals[0] - vals[1])
+        if d1_l:
+            self.tau_hi = float(np.quantile(d1_l, q_hi))
+            self.tau_lo = float(np.median(d1_l))
+            self.delta_gap = float(np.quantile(gap_l, q_gap))
+        return {
+            "tau_hi": round(self.tau_hi, 4),
+            "tau_lo": round(self.tau_lo, 4),
+            "delta_gap": round(self.delta_gap, 4),
+        }
+
+    def query_gated(
+        self,
+        raw_keys: torch.Tensor,
+        tombstones: set[int] | None = None,
+        active_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, torch.Tensor, np.ndarray, np.ndarray]:
+        eff_mask = self._combine_active_mask(active_mask=active_mask, tombstones=tombstones)
+        k_search = min(2, self.n_entries)
+        use_exact = self.ivf is not None and self.n_entries <= 200_000
+        sims, idxs = self.search_asymmetric(raw_keys, topk=k_search, active_mask=eff_mask, exact=use_exact)
+        B = sims.shape[0]
+        if self.ivf is not None and not use_exact and B > 0:
+            # Guard against IVF missing s2 and inflating s1 - s2 in the margin band [tau_lo, tau_hi)
+            borderline = [
+                qi for qi in range(B)
+                if idxs.shape[1] >= 1 and int(idxs[qi, 0]) >= 0
+                and self.tau_lo <= float(sims[qi, 0]) < self.tau_hi
+            ]
+            if borderline:
+                s_ex, i_ex = self.search_asymmetric(raw_keys[borderline], topk=k_search, active_mask=eff_mask, exact=True)
+                for loc_i, qi in enumerate(borderline):
+                    sims[qi] = s_ex[loc_i]
+                    idxs[qi] = i_ex[loc_i]
+        bidx = np.full(B, -1, dtype=np.int64)
+        s1 = np.full(B, -1e9, dtype=np.float32)
+        s2 = np.full(B, -1e9, dtype=np.float32)
+        has_s2 = np.zeros(B, dtype=bool)
+        for qi in range(B):
+            if idxs.shape[1] >= 1 and int(idxs[qi, 0]) >= 0:
+                s1[qi] = float(sims[qi, 0])
+                bidx[qi] = int(idxs[qi, 0])
+            if idxs.shape[1] >= 2 and int(idxs[qi, 1]) >= 0:
+                s2[qi] = float(sims[qi, 1])
+                has_s2[qi] = True
+        valid = bidx >= 0
+        # Margin clause requires a real 2nd active candidate (`has_s2`) so 1-row stores never bypass tau_hi!
+        hits = valid & ((s1 >= self.tau_hi) | ((s1 >= self.tau_lo) & has_s2 & ((s1 - s2) >= self.delta_gap)))
+        safe_bidx = np.where(valid, bidx, 0)
+        u_top = self.get_canonical_anchors(safe_bidx)
+        return hits, u_top, s1, bidx
+
+    def query_two_tier(
+        self,
+        raw_keys: torch.Tensor,
+        tier2_topk: int = 3,
+        tombstones: set[int] | None = None,
+        active_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, torch.Tensor, np.ndarray]:
+        eff_mask = self._combine_active_mask(active_mask=active_mask, tombstones=tombstones)
+        k_out = min(max(2, tier2_topk), self.n_entries)
+        use_exact = self.ivf is not None and self.n_entries <= 200_000
+        sims, idxs = self.search_asymmetric(raw_keys, topk=k_out, active_mask=eff_mask, exact=use_exact)
+        B = sims.shape[0]
+        if self.ivf is not None and not use_exact and B > 0:
+            borderline = [
+                qi for qi in range(B)
+                if idxs.shape[1] >= 1 and int(idxs[qi, 0]) >= 0
+                and self.tau_lo <= float(sims[qi, 0]) < self.tau_hi
+            ]
+            if borderline:
+                s_ex, i_ex = self.search_asymmetric(raw_keys[borderline], topk=k_out, active_mask=eff_mask, exact=True)
+                for loc_i, qi in enumerate(borderline):
+                    sims[qi] = s_ex[loc_i]
+                    idxs[qi] = i_ex[loc_i]
+        top_idxs = np.full((B, k_out), -1, dtype=np.int64)
+        s1 = np.full(B, -1e9, dtype=np.float32)
+        s2 = np.full(B, -1e9, dtype=np.float32)
+        has_s2 = np.zeros(B, dtype=bool)
+        for qi in range(B):
+            kept = [(float(sc), int(di)) for sc, di in zip(sims[qi], idxs[qi]) if int(di) >= 0]
+            if kept:
+                s1[qi] = kept[0][0]
+            if len(kept) >= 2:
+                s2[qi] = kept[1][0]
+                has_s2[qi] = True
+            for r in range(min(k_out, len(kept))):
+                top_idxs[qi, r] = kept[r][1]
+        has_any = top_idxs[:, 0] >= 0
+        tier1 = has_any & ((s1 >= self.tau_hi) | ((s1 >= self.tau_lo) & has_s2 & ((s1 - s2) >= self.delta_gap)))
+        tier2 = has_any & (~tier1) & (s1 >= self.tau_lo)
+        safe_top = np.where(top_idxs >= 0, top_idxs, 0)
+        u_topk = self.get_canonical_anchors(safe_top)
+        return tier1, tier2, u_topk, top_idxs
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "mu_key": self.mu_key,
+            "pcs_key": self.pcs_key,
+            "d_key": self.d_key,
+            "key_bits": self.key_bits,
+            "rerank_k": self.rerank_k,
+            "seed": self.seed,
+            "packed_sign": self.packed_sign,
+            "packed_mag": self.packed_mag,
+            "packed_4bit": self.packed_4bit,
+            "alpha_f16": self.alpha_f16,
+            "erased_mask": self.erased_mask,
+            "tau_hi": self.tau_hi,
+            "tau_lo": self.tau_lo,
+            "delta_gap": self.delta_gap,
+        }
+
+    def export_tensors(
+        self, omit_seed: bool = False, *, compress: bool = True
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        tensors: dict[str, np.ndarray] = {
+            "rabitq.mu_key": self.mu_key.numpy().astype(np.float32),
+            "rabitq.pcs_key": self.pcs_key.numpy().astype(np.float32),
+        }
+        meta: dict[str, Any] = {
+            "d_key": self.d_key,
+            "key_bits": self.key_bits,
+            "rerank_k": self.rerank_k,
+            "tau_hi": self.tau_hi,
+            "tau_lo": self.tau_lo,
+            "delta_gap": self.delta_gap,
+        }
+        if self.residual_format:
+            meta["format"] = "exrabitq"
+            if self.packed_sign is not None:
+                tensors["rabitq.packed_sign"] = np.ascontiguousarray(self.packed_sign)
+            if self.beta_f16 is not None:
+                tensors["rabitq.beta_f16"] = np.ascontiguousarray(self.beta_f16)
+            if self.f1b_f16 is not None:
+                tensors["rabitq.f1b_f16"] = np.ascontiguousarray(self.f1b_f16)
+            if self.key_bits == 4 and self.packed_ex3 is not None and self.f4b_f16 is not None:
+                tensors["rabitq.f4b_f16"] = np.ascontiguousarray(self.f4b_f16)
+                comp_ex3 = _zstd_compress_l1(self.packed_ex3) if (compress and self.n_entries >= 256) else None
+                if comp_ex3 is not None:
+                    tensors["rabitq.packed_ex3_zstd"] = np.frombuffer(comp_ex3, dtype=np.uint8).copy()
+                else:
+                    tensors["rabitq.packed_ex3"] = np.ascontiguousarray(self.packed_ex3)
+        else:
+            if self.packed_sign is not None:
+                tensors["rabitq.packed_sign"] = np.ascontiguousarray(self.packed_sign)
+            if self.packed_mag is not None:
+                tensors["rabitq.packed_mag"] = np.ascontiguousarray(self.packed_mag)
+            if self.packed_4bit is not None:
+                tensors["rabitq.packed_4bit"] = np.ascontiguousarray(self.packed_4bit)
+            if self.alpha_f16 is not None:
+                tensors["rabitq.alpha_f16"] = np.ascontiguousarray(self.alpha_f16)
+        if self._n_erased > 0 and self.erased_mask.size > 0 and self.erased_mask.any():
+            tensors["rabitq.erased_mask"] = np.ascontiguousarray(self.erased_mask.astype(np.uint8))
+        if not omit_seed:
+            meta["seed"] = self.seed
+        if self.ivf is not None:
+            ivf_t, ivf_m = self.ivf.export_tensors(omit_seed=omit_seed)
+            tensors.update(ivf_t)
+            meta["ivf"] = ivf_m
+        return tensors, meta
+
+    @classmethod
+    def from_tensors(
+        cls,
+        tensors: dict[str, np.ndarray],
+        meta: dict[str, Any],
+        device: str = "cpu",
+        seed_override: int | None = None,
+    ) -> "ConformalRaBitQ":
+        mu_np = np.ascontiguousarray(tensors["rabitq.mu_key"], dtype=np.float32)
+        pcs_np = np.ascontiguousarray(tensors["rabitq.pcs_key"], dtype=np.float32)
+        if not np.isfinite(mu_np).all() or not np.isfinite(pcs_np).all():
+            raise ValueError("Non-finite values in rabitq.mu_key / rabitq.pcs_key")
+        raw_seed = seed_override if seed_override is not None else meta["seed"]
+        if isinstance(raw_seed, bool) or isinstance(meta["d_key"], bool) or isinstance(meta["key_bits"], bool) or isinstance(meta["rerank_k"], bool):
+            raise SRMSecurityError("Invalid bool integer field in rabitq metadata.")
+        seed = int(raw_seed)
+        fmt_str = str(meta.get("format", ""))
+        if fmt_str not in ("", "exrabitq"):
+            raise SRMSecurityError(f"Unsupported rabitq format: {fmt_str!r}")
+        is_res = fmt_str == "exrabitq"
+        kb_m = int(meta["key_bits"])
+        dk_m = int(meta["d_key"])
+        if is_res and kb_m not in (1, 4):
+            raise SRMSecurityError(f"exrabitq only supports key_bits in (1, 4), got {kb_m}")
+        obj = cls(
+            mu_key=torch.from_numpy(mu_np),
+            pcs_key=torch.from_numpy(pcs_np),
+            d_key=dk_m,
+            key_bits=kb_m,
+            rerank_k=int(meta["rerank_k"]),
+            seed=seed,
+            device=device,
+            residual=is_res,
+        )
+        obj.tau_hi = float(meta["tau_hi"])
+        obj.tau_lo = float(meta["tau_lo"])
+        obj.delta_gap = float(meta["delta_gap"])
+        if not all(math.isfinite(x) for x in (obj.tau_hi, obj.tau_lo, obj.delta_gap)):
+            raise ValueError("Non-finite conformal thresholds in rabitq metadata")
+
+        if is_res:
+            for req_k in ("rabitq.packed_sign", "rabitq.beta_f16", "rabitq.f1b_f16"):
+                if req_k not in tensors:
+                    raise SRMSecurityError(f"Missing required exrabitq tensor: {req_k!r}")
+            ps_raw = tensors["rabitq.packed_sign"]
+            bf_raw = tensors["rabitq.beta_f16"]
+            f1_raw = tensors["rabitq.f1b_f16"]
+            if ps_raw.ndim != 2 or ps_raw.dtype != np.uint8 or ps_raw.shape[1] != dk_m // 8:
+                raise SRMSecurityError(f"Invalid rabitq.packed_sign shape/dtype: {ps_raw.shape} {ps_raw.dtype}")
+            n_ent = int(ps_raw.shape[0])
+            if bf_raw.ndim != 1 or bf_raw.dtype != np.float16 or bf_raw.shape[0] != n_ent:
+                raise SRMSecurityError(f"Invalid rabitq.beta_f16 shape/dtype: {bf_raw.shape} {bf_raw.dtype}")
+            if f1_raw.ndim != 1 or f1_raw.dtype != np.float16 or f1_raw.shape[0] != n_ent:
+                raise SRMSecurityError(f"Invalid rabitq.f1b_f16 shape/dtype: {f1_raw.shape} {f1_raw.dtype}")
+            obj.packed_sign = np.ascontiguousarray(ps_raw, dtype=np.uint8)
+            obj.beta_f16 = np.ascontiguousarray(bf_raw, dtype=np.float16)
+            obj.f1b_f16 = np.ascontiguousarray(f1_raw, dtype=np.float16)
+            if not np.isfinite(obj.beta_f16.astype(np.float32)).all():
+                raise SRMSecurityError("Non-finite values in rabitq.beta_f16")
+            if not np.isfinite(obj.f1b_f16.astype(np.float32)).all():
+                raise SRMSecurityError("Non-finite values in rabitq.f1b_f16")
+            obj.n_entries = n_ent
+            if obj.key_bits == 4:
+                if "rabitq.f4b_f16" not in tensors:
+                    raise SRMSecurityError("Missing required rabitq.f4b_f16 for 4-bit exrabitq.")
+                f4_raw = tensors["rabitq.f4b_f16"]
+                if f4_raw.ndim != 1 or f4_raw.dtype != np.float16 or f4_raw.shape[0] != n_ent:
+                    raise SRMSecurityError(f"Invalid rabitq.f4b_f16 shape/dtype: {f4_raw.shape} {f4_raw.dtype}")
+                obj.f4b_f16 = np.ascontiguousarray(f4_raw, dtype=np.float16)
+                if not np.isfinite(obj.f4b_f16.astype(np.float32)).all():
+                    raise SRMSecurityError("Non-finite values in rabitq.f4b_f16")
+                has_z = "rabitq.packed_ex3_zstd" in tensors
+                has_r = "rabitq.packed_ex3" in tensors
+                if has_z == has_r:
+                    raise SRMSecurityError("exrabitq 4-bit requires exactly one of packed_ex3_zstd or packed_ex3.")
+                exp_ex3 = n_ent * (dk_m // 8) * 3
+                if has_z:
+                    ex3_z = tensors["rabitq.packed_ex3_zstd"]
+                    if ex3_z.ndim != 1 or ex3_z.dtype != np.uint8:
+                        raise SRMSecurityError("Invalid rabitq.packed_ex3_zstd shape/dtype.")
+                    raw_ex3 = _zstd_decompress_exact(ex3_z, exp_ex3, "rabitq.packed_ex3_zstd")
+                    obj.packed_ex3 = np.frombuffer(raw_ex3, dtype=np.uint8).copy().reshape(n_ent, (dk_m // 8) * 3)
+                else:
+                    ex3_r = tensors["rabitq.packed_ex3"]
+                    if ex3_r.ndim != 2 or ex3_r.dtype != np.uint8 or ex3_r.shape != (n_ent, (dk_m // 8) * 3):
+                        raise SRMSecurityError(f"Invalid rabitq.packed_ex3 shape/dtype: {ex3_r.shape} {ex3_r.dtype}")
+                    obj.packed_ex3 = np.ascontiguousarray(ex3_r, dtype=np.uint8)
+        else:
+            obj.packed_sign = np.ascontiguousarray(tensors["rabitq.packed_sign"]) if "rabitq.packed_sign" in tensors else None
+            obj.packed_mag = np.ascontiguousarray(tensors["rabitq.packed_mag"]) if "rabitq.packed_mag" in tensors else None
+            obj.packed_4bit = np.ascontiguousarray(tensors["rabitq.packed_4bit"]) if "rabitq.packed_4bit" in tensors else None
+            obj.alpha_f16 = np.ascontiguousarray(tensors["rabitq.alpha_f16"]) if "rabitq.alpha_f16" in tensors else None
+            if obj.alpha_f16 is not None and not np.isfinite(obj.alpha_f16.astype(np.float32)).all():
+                raise ValueError("Non-finite values in rabitq.alpha_f16")
+            if obj.key_bits == 4 and obj.packed_4bit is not None:
+                obj.n_entries = int(obj.packed_4bit.shape[0])
+            else:
+                obj.n_entries = 0 if obj.packed_sign is None else int(obj.packed_sign.shape[0])
+
+        if "rabitq.erased_mask" in tensors:
+            obj.erased_mask = tensors["rabitq.erased_mask"].astype(bool)
+            obj._n_erased = int(np.count_nonzero(obj.erased_mask))
+        else:
+            obj.erased_mask = np.zeros(obj.n_entries, dtype=bool)
+            obj._n_erased = 0
+
+        if not is_res:
+            obj.rebuild_index()
+
+        has_ivf_t = ("rabitq.ivf_centroids_f16" in tensors) or ("rabitq.ivf_doc_clusters" in tensors)
+        if has_ivf_t or ("ivf" in meta and meta["ivf"] is not None):
+            ivf_meta = meta.get("ivf")
+            if not isinstance(ivf_meta, dict):
+                raise ValueError("Missing or invalid rabitq.ivf metadata alongside IVF tensors.")
+            if is_res:
+                obj.ivf = IVFRaBitQIndex.from_tensors(
+                    tensors,
+                    ivf_meta,
+                    d_key=obj.d_key,
+                    n_docs=obj.n_entries,
+                    device="cpu",
+                    seed_override=seed,
+                    sign_plane_u8=obj.packed_sign,
+                    erased_mask=obj.erased_mask,
+                    beta_f16=obj.beta_f16,
+                    f1b_f16=obj.f1b_f16,
+                    Q_T_np=obj._Q_T_np,
+                    keep_ivf_sign_plane=False,
+                )
+            else:
+                sp_for_csr = obj._sign_plane_for_hamming() if obj.device.type == "cpu" else None
+                obj.ivf = IVFRaBitQIndex.from_tensors(
+                    tensors,
+                    ivf_meta,
+                    d_key=obj.d_key,
+                    n_docs=obj.n_entries,
+                    device="cpu",
+                    seed_override=seed,
+                    sign_plane_u8=sp_for_csr,
+                    erased_mask=obj.erased_mask,
+                )
+        return obj
+
+    @classmethod
+    def from_state_dict(cls, sd: dict[str, Any], device: str = "cpu") -> "ConformalRaBitQ":
+        obj = cls(
+            mu_key=sd["mu_key"],
+            pcs_key=sd["pcs_key"],
+            d_key=int(sd["d_key"]),
+            key_bits=int(sd["key_bits"]),
+            rerank_k=int(sd["rerank_k"]),
+            seed=int(sd["seed"]),
+            device=device,
+        )
+        obj.packed_sign = sd.get("packed_sign")
+        obj.packed_mag = sd.get("packed_mag")
+        obj.packed_4bit = sd.get("packed_4bit")
+        obj.alpha_f16 = sd["alpha_f16"]
+        obj.tau_hi = float(sd["tau_hi"])
+        obj.tau_lo = float(sd["tau_lo"])
+        obj.delta_gap = float(sd["delta_gap"])
+        if obj.key_bits == 4 and obj.packed_4bit is not None:
+            obj.n_entries = int(obj.packed_4bit.shape[0])
+        else:
+            obj.n_entries = 0 if obj.packed_sign is None else int(obj.packed_sign.shape[0])
+        em = sd.get("erased_mask")
+        obj.erased_mask = np.asarray(em, dtype=bool) if em is not None else np.zeros(obj.n_entries, dtype=bool)
+        obj._n_erased = int(np.count_nonzero(obj.erased_mask))
+        obj.rebuild_index()
+        return obj

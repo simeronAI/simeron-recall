@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=77.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "simeron-recall"
+version = "1.0.0"
+description = "Single-file encrypted hybrid memory for AI models with multi-threaded C99 SIMD search, keyed keyword matching, and Zstd storage."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+  { name = "Konstantinos Sarantinos" },
+  { name = "Gregory Sarantinos" },
+  { name = "Simeron Technologies" }
+]
+keywords = ["llm", "memory", "rag", "1-bit", "zstd", "aes-gcm", "hopfield", "triton", "safetensors", "unlearning", "neural-memory"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "numpy>=1.24.0",
+  "torch>=2.1.0",
+  "transformers>=4.51.0",
+  "safetensors>=0.4.3",
+  "cryptography>=41.0.0",
+  "zstandard>=0.22.0",
+  "huggingface_hub>=0.24.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/simeronAI/simeron-recall"
+Repository = "https://github.com/simeronAI/simeron-recall"
+Issues = "https://github.com/simeronAI/simeron-recall/issues"
+Documentation = "https://huggingface.co/SimeronAI/simeron-recall"
+
+[project.optional-dependencies]
+faiss = ["faiss-cpu>=1.8.0"]
+triton = ["triton>=2.2.0; platform_system == 'Linux' and platform_machine == 'x86_64'"]
+qwen35 = ["transformers>=5.2.0", "torch>=2.4.0", "accelerate>=1.1.0"]
+embeddinggemma = ["sentence-transformers>=3.0.0"]
+all = [
+  "torch>=2.4.0",
+  "transformers>=5.2.0",
+  "sentence-transformers>=3.0.0",
+  "faiss-cpu>=1.8.0",
+  "triton>=2.2.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "accelerate>=1.1.0",
+  "sentencepiece>=0.2.0",
+  "protobuf>=4.25.0",
+]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+simeron-recall = "simeron_recall.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["simeron_recall*"]

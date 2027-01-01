@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install CPU PyTorch and dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            pip install --index-url https://download.pytorch.org/whl/cpu torch
+          else
+            pip install torch
+          fi
+          pip install -e ".[dev,faiss]" gradio build
+          pip check
+
+      - name: Run full test suite and release checks
+        run: |
+          pytest -v tests/
+          python scripts/verify_release.py --allow-missing-srm
+
+      - name: Build and verify wheel and sdist
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          python -m build
+          python -c "
+          import pathlib, tarfile, zipfile
+          whl = next(pathlib.Path('dist').glob('*.whl'))
+          sdist = next(pathlib.Path('dist').glob('*.tar.gz'))
+          with zipfile.ZipFile(whl) as zf:
+              names_w = zf.namelist()
+              assert not any(n.endswith('.srm') for n in names_w)
+              assert any('_fast_cpu' in n and n.endswith('.so') for n in names_w), f'Missing _fast_cpu .so in wheel: {names_w}'
+          with tarfile.open(sdist) as tf:
+              names = tf.getnames()
+              assert not any(n.endswith('.srm') for n in names)
+              assert not any(n.endswith(('.so', '.pyd', '.dll')) for n in names)
+              assert any(n.endswith('LICENSE') for n in names)
+              assert any(n.endswith('SECURITY.md') for n in names)
+              assert any(n.endswith('setup.py') for n in names)
+              assert any(n.endswith('_fast_cpu.c') for n in names)
+              assert any(n.endswith('_fast_cpu_kernels.h') for n in names)
+          print('PACKAGE_OK:', whl.name, whl.stat().st_size, sdist.name, sdist.stat().st_size)
+          "
