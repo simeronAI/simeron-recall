@@ -24,6 +24,7 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
@@ -41,6 +42,8 @@ Homepage = "https://github.com/simeronAI/simeron-recall"
 Repository = "https://github.com/simeronAI/simeron-recall"
 Issues = "https://github.com/simeronAI/simeron-recall/issues"
 Documentation = "https://huggingface.co/SimeronAI/simeron-recall"
+Demo = "https://huggingface.co/spaces/SimeronAI/simeron-recall-demo"
+Paper = "https://arxiv.org/abs/2612.48768"
 
 [project.optional-dependencies]
 faiss = ["faiss-cpu>=1.8.0"]

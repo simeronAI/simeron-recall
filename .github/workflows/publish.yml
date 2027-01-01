@@ -1,0 +1,215 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      upload_to_pypi:
+        description: "Upload built distributions to PyPI (set false for dry-run verification)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build_sdist:
+    name: Build source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Prepare PyPI README with absolute links
+        run: |
+          python - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("README.md")
+          s = p.read_text(encoding="utf-8")
+          raw = "https://raw.githubusercontent.com/simeronAI/simeron-recall/main"
+          blob = "https://github.com/simeronAI/simeron-recall/blob/main"
+          s = re.sub(
+              r"<picture>.*?</picture>",
+              f'<img alt="Simeron Recall" src="{raw}/assets/banner_light.svg" width="100%">',
+              s,
+              count=1,
+              flags=re.S,
+          )
+          s = s.replace("(assets/", f"({raw}/assets/")
+          s = s.replace("(SECURITY.md)", f"({blob}/SECURITY.md)")
+          s = s.replace("(CONTRIBUTING.md)", f"({blob}/CONTRIBUTING.md)")
+          s = s.replace("(LICENSE)", f"({blob}/LICENSE)")
+          s = s.replace(
+              'pip install git+https://github.com/simeronAI/simeron-recall.git',
+              'pip install simeron-recall',
+          )
+          s = s.replace(
+              ' @ git+https://github.com/simeronAI/simeron-recall.git',
+              '',
+          )
+          p.write_text(s, encoding="utf-8")
+          assert "(assets/" not in s and "git+https://github.com/simeronAI/simeron-recall.git" not in s
+          print("PYPI_README_OK:", len(s), "bytes")
+          PY
+
+      - name: Build and check sdist
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --sdist --outdir dist/
+          twine check --strict dist/*
+          python - <<'PY'
+          import pathlib, tarfile
+          sdist = next(pathlib.Path("dist").glob("*.tar.gz"))
+          with tarfile.open(sdist) as tf:
+              names = tf.getnames()
+              assert not any(n.endswith(".srm") for n in names), "Found .srm in sdist"
+              assert not any(n.endswith((".so", ".pyd", ".dll")) for n in names), "Found binary in sdist"
+              assert any(n.endswith("_fast_cpu.c") for n in names), "Missing _fast_cpu.c"
+              assert any(n.endswith("_fast_cpu_kernels.h") for n in names), "Missing _fast_cpu_kernels.h"
+          print("SDIST_OK:", sdist.name, sdist.stat().st_size)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-sdist
+          path: dist/*.tar.gz
+
+  build_wheels:
+    name: Build wheels (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cibw_build: "cp310-manylinux_x86_64 cp311-manylinux_x86_64 cp312-manylinux_x86_64 cp313-manylinux_x86_64"
+            artifact_id: linux-x86_64
+          - os: ubuntu-24.04-arm
+            cibw_build: "cp310-manylinux_aarch64 cp311-manylinux_aarch64 cp312-manylinux_aarch64 cp313-manylinux_aarch64"
+            artifact_id: linux-aarch64
+          - os: macos-latest
+            cibw_build: "cp310-macosx_arm64 cp311-macosx_arm64 cp312-macosx_arm64 cp313-macosx_arm64"
+            artifact_id: macos-arm64
+          - os: windows-latest
+            cibw_build: "cp310-win_amd64 cp311-win_amd64 cp312-win_amd64 cp313-win_amd64"
+            artifact_id: windows-amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Prepare PyPI README with absolute links
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("README.md")
+          s = p.read_text(encoding="utf-8")
+          raw = "https://raw.githubusercontent.com/simeronAI/simeron-recall/main"
+          blob = "https://github.com/simeronAI/simeron-recall/blob/main"
+          s = re.sub(
+              r"<picture>.*?</picture>",
+              f'<img alt="Simeron Recall" src="{raw}/assets/banner_light.svg" width="100%">',
+              s,
+              count=1,
+              flags=re.S,
+          )
+          s = s.replace("(assets/", f"({raw}/assets/")
+          s = s.replace("(SECURITY.md)", f"({blob}/SECURITY.md)")
+          s = s.replace("(CONTRIBUTING.md)", f"({blob}/CONTRIBUTING.md)")
+          s = s.replace("(LICENSE)", f"({blob}/LICENSE)")
+          s = s.replace(
+              'pip install git+https://github.com/simeronAI/simeron-recall.git',
+              'pip install simeron-recall',
+          )
+          s = s.replace(
+              ' @ git+https://github.com/simeronAI/simeron-recall.git',
+              '',
+          )
+          p.write_text(s, encoding="utf-8")
+          PY
+
+      - name: Build native C99 SIMD wheels
+        uses: pypa/cibuildwheel@v4.4.0
+        env:
+          CIBW_BUILD: ${{ matrix.cibw_build }}
+          CIBW_TEST_SKIP: "*"
+
+      - name: Verify compiled C extension and wheel metadata
+        shell: bash
+        run: |
+          python -m pip install --upgrade twine
+          twine check --strict wheelhouse/*.whl
+          python - <<'PY'
+          import importlib.util, pathlib, tempfile, zipfile
+          wheels = sorted(pathlib.Path("wheelhouse").glob("*.whl"))
+          assert len(wheels) == 4, f"Expected 4 wheels, got {[w.name for w in wheels]}"
+          for w in wheels:
+              with zipfile.ZipFile(w) as zf:
+                  names = zf.namelist()
+                  assert not any(n.endswith(".srm") for n in names), f"Found .srm in {w.name}"
+                  exts = [n for n in names if "_fast_cpu" in n and n.endswith((".so", ".pyd"))]
+                  assert exts, f"Missing compiled _fast_cpu extension in {w.name}: {names}"
+              print("WHEEL_OK:", w.name, w.stat().st_size, exts[0])
+          # Load cp312 native extension directly on runner to verify ABI & CPUID dispatch
+          cp312 = next(w for w in wheels if "cp312" in w.name)
+          with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+              with zipfile.ZipFile(cp312) as zf:
+                  ext_member = next(n for n in zf.namelist() if "_fast_cpu" in n and n.endswith((".so", ".pyd")))
+                  out = pathlib.Path(zf.extract(ext_member, td))
+              spec = importlib.util.spec_from_file_location("simeron_recall._fast_cpu", out)
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              backend = mod.simd_backend()
+              assert backend and isinstance(backend, str)
+              prev = mod.get_num_threads()
+              assert mod.set_num_threads(2) == 2
+              assert mod.set_num_threads(prev) == prev
+              print("NATIVE_EXT_LIVE_OK:", cp312.name, "backend=", backend, "threads=", prev)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-wheels-${{ matrix.artifact_id }}
+          path: wheelhouse/*.whl
+
+  publish:
+    name: Publish to PyPI
+    needs: [build_sdist, build_wheels]
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.upload_to_pypi == true)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/simeron-recall
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pypi-*
+          path: dist/
+          merge-multiple: true
+
+      - name: Verify final artifact bundle
+        run: |
+          ls -lh dist/
+          python -c "
+          import pathlib
+          sdists = list(pathlib.Path('dist').glob('*.tar.gz'))
+          wheels = list(pathlib.Path('dist').glob('*.whl'))
+          assert len(sdists) == 1, f'Expected 1 sdist, got {len(sdists)}'
+          assert len(wheels) == 16, f'Expected 16 wheels, got {len(wheels)}'
+          print(f'BUNDLE_OK: 1 sdist + {len(wheels)} wheels ready for PyPI')
+          "
+
+      - name: Upload to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          packages-dir: dist/
