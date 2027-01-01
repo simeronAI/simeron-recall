@@ -1,7 +1,9 @@
 """High-level 5-line developer API for Simeron Recall (v1.0.0 hardened)."""
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import inspect
 import math
 import os
 import pathlib
@@ -28,14 +30,298 @@ from .metadata import ColumnarMetadataStore
 from .rabitq import ConformalRaBitQ
 from .serialization import (
     SRMSecurityError,
+    WAL_OP_ADD,
+    WAL_OP_DELETE,
+    WAL_OP_UPDATE,
+    WAL_VEC_EXRABITQ_1B,
+    WAL_VEC_EXRABITQ_4B,
+    WAL_VEC_LEGACY_RABITQ,
+    WAL_VEC_RAW_F16,
     derive_secret_params,
+    derive_wal_keys,
     load_srm_v2,
+    read_wal_frames,
     save_srm_v2,
     save_srm_v2_bytes,
     verify_key_check_tag,
     verify_srm_v2_mac,
+    zero_bytearray,
 )
 from .zstd_store import EncryptedZstdVault
+
+_RABITQ_ADD_SUPPORTS_RETURN_ANCHORS: bool | None = None
+
+
+def _rabitq_add_batch(
+    rabitq: ConformalRaBitQ,
+    raw_keys: torch.Tensor,
+    *,
+    return_anchors: bool,
+) -> torch.Tensor | None:
+    """Call `rabitq.add_batch` passing `return_anchors=` whenever supported by `ConformalRaBitQ`."""
+    global _RABITQ_ADD_SUPPORTS_RETURN_ANCHORS
+    if _RABITQ_ADD_SUPPORTS_RETURN_ANCHORS is None:
+        _RABITQ_ADD_SUPPORTS_RETURN_ANCHORS = "return_anchors" in inspect.signature(ConformalRaBitQ.add_batch).parameters
+    if _RABITQ_ADD_SUPPORTS_RETURN_ANCHORS:
+        return rabitq.add_batch(raw_keys, return_anchors=return_anchors)  # type: ignore[call-arg]
+    return rabitq.add_batch(raw_keys)
+
+
+def _encode_rabitq_wal_batch(
+    rabitq: ConformalRaBitQ,
+    start_rid: int,
+    count: int,
+    raw_keys: torch.Tensor,
+    *,
+    ivf_rebuilt: bool = False,
+) -> tuple[int, bytes]:
+    """Export WAL vector payload using fast pre-quantized codecs `1/2/3` when available, else `RAW_F16` (`4`)."""
+    if (
+        (not ivf_rebuilt)
+        and (start_rid > 0 or getattr(rabitq, "ivf", None) is None)
+        and hasattr(rabitq, "export_row_wal")
+        and hasattr(rabitq, "append_quantized_wal_batch")
+        and hasattr(rabitq, "update_row_wal")
+    ):
+        try:
+            parts: list[bytes] = []
+            codec_seen: int | None = None
+            row_len: int | None = None
+            all_compatible = True
+            for rid in range(start_rid, start_rid + count):
+                res = rabitq.export_row_wal(rid)  # type: ignore[attr-defined]
+                if (
+                    isinstance(res, tuple)
+                    and len(res) == 2
+                    and isinstance(res[0], int)
+                    and res[0] in (WAL_VEC_EXRABITQ_4B, WAL_VEC_EXRABITQ_1B, WAL_VEC_LEGACY_RABITQ)
+                    and isinstance(res[1], (bytes, bytearray))
+                ):
+                    c_i, rb = int(res[0]), bytes(res[1])
+                    # In residual mode, if add_batch triggered fresh IVF clustering (cid != 0xFFFF),
+                    # fall back to RAW_F16 so replay builds identical centroids/clusters.
+                    if c_i in (WAL_VEC_EXRABITQ_4B, WAL_VEC_EXRABITQ_1B) and len(rb) >= 3:
+                        cid_val = int.from_bytes(rb[1:3], "little")
+                        if cid_val != 0xFFFF:
+                            all_compatible = False
+                            break
+                    # In legacy mode, if IVF was newly created or rebuilt (start_rid == 0 or empty delta_ids)
+                    # with assigned cluster IDs (cid != 0xFFFF), fall back to RAW_F16 so replay matches IVF state.
+                    if c_i == WAL_VEC_LEGACY_RABITQ and len(rb) >= 4:
+                        cid_val = int.from_bytes(rb[2:4], "little")
+                        ivf_obj = getattr(rabitq, "ivf", None)
+                        if cid_val != 0xFFFF and (
+                            start_rid == 0 or ivf_obj is None or len(getattr(ivf_obj, "delta_ids", ())) == 0
+                        ):
+                            all_compatible = False
+                            break
+                    if codec_seen is None:
+                        codec_seen = c_i
+                        row_len = len(rb)
+                    elif codec_seen != c_i or row_len != len(rb):
+                        all_compatible = False
+                        break
+                    parts.append(rb)
+                else:
+                    all_compatible = False
+                    break
+            if all_compatible and codec_seen is not None and len(parts) == count:
+                return codec_seen, b"".join(parts)
+        except Exception:
+            pass
+    arr_f16 = np.ascontiguousarray(raw_keys.detach().float().cpu().numpy(), dtype="<f2")
+    return WAL_VEC_RAW_F16, arr_f16.tobytes()
+
+
+def _encode_rabitq_wal_row(
+    rabitq: ConformalRaBitQ,
+    rid: int,
+    raw_key: torch.Tensor,
+) -> tuple[int, bytes]:
+    """Export a single updated row's WAL vector payload (codecs `1/2/3` if supported, else `RAW_F16`)."""
+    if (
+        hasattr(rabitq, "export_row_wal")
+        and hasattr(rabitq, "update_row_wal")
+    ):
+        try:
+            res = rabitq.export_row_wal(rid)  # type: ignore[attr-defined]
+            if (
+                isinstance(res, tuple)
+                and len(res) == 2
+                and isinstance(res[0], int)
+                and res[0] in (WAL_VEC_EXRABITQ_1B, WAL_VEC_EXRABITQ_4B, WAL_VEC_LEGACY_RABITQ)
+                and isinstance(res[1], (bytes, bytearray))
+            ):
+                return int(res[0]), bytes(res[1])
+        except Exception:
+            pass
+    arr_f16 = np.ascontiguousarray(raw_key.detach().float().cpu().numpy().reshape(1, -1), dtype="<f2")
+    return WAL_VEC_RAW_F16, arr_f16.tobytes()
+
+
+def _replay_wal_ops_zstd(obj: Any, ops: list[dict[str, Any]]) -> None:
+    """Replay authenticated `SRMW` WAL operations onto a `backend='zstd'` `RecallStore` or `RecallMemory`."""
+    for op in ops:
+        code = int(op["op"])
+        if code == WAL_OP_ADD:
+            start_rid = int(op["start_rid"])
+            count = int(op["count"])
+            if start_rid != obj.n_records:
+                raise SRMSecurityError(
+                    f"WAL OP_ADD start_rid mismatch: expected {obj.n_records}, got {start_rid}."
+                )
+            if count == 0:
+                continue
+            vals_txt: list[str] = op["vals_txt"]
+            keys_txt: list[str] = op["keys_txt"] if op.get("keys_txt") is not None else vals_txt
+            meta_rows = op.get("meta_rows")
+            vec_codec = int(op["vec_codec"])
+            vec_payload: bytes = op["vec_payload"]
+
+            if obj.rabitq is None:
+                abtt = op.get("abtt_init")
+                if abtt is not None:
+                    mu_np = np.ascontiguousarray(abtt["mu"], dtype=np.float32)
+                    pcs_np = np.ascontiguousarray(abtt["pcs"], dtype=np.float32)
+                    if mu_np.shape != (obj.key_dim,) or pcs_np.ndim != 2 or pcs_np.shape[1] != obj.key_dim:
+                        raise SRMSecurityError(
+                            f"WAL OP_ADD abtt_init shape mismatch: mu={mu_np.shape}, pcs={pcs_np.shape}, expected key_dim={obj.key_dim}."
+                        )
+                    if not (np.isfinite(mu_np).all() and np.isfinite(pcs_np).all()):
+                        raise SRMSecurityError("WAL OP_ADD abtt_init contains non-finite values.")
+                    mu_t = torch.from_numpy(mu_np)
+                    pcs_t = torch.from_numpy(pcs_np)
+                else:
+                    mu_t = torch.zeros(obj.key_dim, dtype=torch.float32)
+                    pcs_t = torch.zeros((0, obj.key_dim), dtype=torch.float32)
+                use_res = bool(getattr(obj, "residual_quantization", obj.kbm25 is not None))
+                obj.rabitq = ConformalRaBitQ(
+                    mu_t,
+                    pcs_t,
+                    d_key=obj.key_dim,
+                    key_bits=obj.key_bits,
+                    seed=obj._rabitq_seed,
+                    device=str(obj.dev),
+                    ivf_nlist=obj._ivf_nlist,
+                    ivf_nprobe=obj._ivf_nprobe,
+                    residual=(use_res and obj.mode == "documents" and obj.key_bits in (1, 4)),
+                )
+
+            try:
+                obj.metadata.validate_batch(count, metadata=meta_rows)
+            except (ValueError, TypeError) as exc:
+                raise SRMSecurityError(f"Invalid WAL OP_ADD metadata: {exc}") from exc
+
+            if vec_codec == WAL_VEC_RAW_F16:
+                expected_nb = count * obj.key_dim * 2
+                if len(vec_payload) != expected_nb:
+                    raise SRMSecurityError(
+                        f"WAL OP_ADD RAW_F16 payload length {len(vec_payload)} != expected {expected_nb}."
+                    )
+                arr_f32 = np.frombuffer(vec_payload, dtype="<f2").reshape(count, obj.key_dim).astype(np.float32)
+                if not np.isfinite(arr_f32).all():
+                    raise SRMSecurityError("WAL OP_ADD RAW_F16 payload contains non-finite values.")
+                _rabitq_add_batch(obj.rabitq, torch.from_numpy(arr_f32), return_anchors=False)
+            elif vec_codec in (WAL_VEC_EXRABITQ_4B, WAL_VEC_EXRABITQ_1B, WAL_VEC_LEGACY_RABITQ):
+                if not hasattr(obj.rabitq, "append_quantized_wal_batch"):
+                    raise SRMSecurityError(
+                        f"WAL OP_ADD pre-quantized codec {vec_codec} requires ConformalRaBitQ.append_quantized_wal_batch."
+                    )
+                if len(vec_payload) == 0 or (len(vec_payload) % count) != 0:
+                    raise SRMSecurityError(
+                        f"WAL OP_ADD quantized payload length {len(vec_payload)} invalid for count={count}."
+                    )
+                row_sz = len(vec_payload) // count
+                blobs = [vec_payload[i * row_sz : (i + 1) * row_sz] for i in range(count)]
+                try:
+                    obj.rabitq.append_quantized_wal_batch(vec_codec, blobs)  # type: ignore[attr-defined]
+                except (ValueError, TypeError) as exc:
+                    raise SRMSecurityError(f"Invalid WAL OP_ADD quantized blob: {exc}") from exc
+            else:
+                raise SRMSecurityError(f"Unsupported WAL OP_ADD vector codec: {vec_codec}")
+
+            conf = op.get("conformal")
+            if conf is not None:
+                obj.rabitq.tau_hi = float(conf["tau_hi"])
+                obj.rabitq.tau_lo = float(conf["tau_lo"])
+                obj.rabitq.delta_gap = float(conf["delta_gap"])
+                obj._conformal_calibrated = True
+
+            if obj.kbm25 is not None:
+                obj.kbm25.add_batch(keys_txt)
+            if obj.lexbloom is not None:
+                obj.lexbloom.add_batch(keys_txt)
+            assert obj.vault is not None
+            obj.vault.add_batch(vals_txt)
+            try:
+                obj.metadata.add_batch(count, metadata=meta_rows)
+            except (ValueError, TypeError) as exc:
+                raise SRMSecurityError(f"Invalid WAL OP_ADD metadata: {exc}") from exc
+            obj.n_records += count
+
+        elif code == WAL_OP_UPDATE:
+            rid = int(op["rid"])
+            if rid < 0 or rid >= obj.n_records:
+                raise SRMSecurityError(f"WAL OP_UPDATE rid {rid} out of range [0, {obj.n_records}).")
+            assert obj.vault is not None and obj.rabitq is not None
+            try:
+                obj.metadata.validate_row_update(rid, metadata=op.get("meta_row"))
+            except (ValueError, TypeError) as exc:
+                raise SRMSecurityError(f"Invalid WAL OP_UPDATE metadata: {exc}") from exc
+            if bool(op.get("has_routing", True)):
+                vec_codec = int(op["vec_codec"])
+                vec_payload = op["vec_payload"]
+                if vec_codec == WAL_VEC_RAW_F16:
+                    expected_nb = obj.key_dim * 2
+                    if len(vec_payload) != expected_nb:
+                        raise SRMSecurityError(
+                            f"WAL OP_UPDATE RAW_F16 payload length {len(vec_payload)} != expected {expected_nb}."
+                        )
+                    arr_f32 = np.frombuffer(vec_payload, dtype="<f2").reshape(1, obj.key_dim).astype(np.float32)
+                    if not np.isfinite(arr_f32).all():
+                        raise SRMSecurityError("WAL OP_UPDATE RAW_F16 payload contains non-finite values.")
+                    obj.rabitq.update_row(rid, torch.from_numpy(arr_f32))
+                elif vec_codec in (WAL_VEC_EXRABITQ_4B, WAL_VEC_EXRABITQ_1B, WAL_VEC_LEGACY_RABITQ):
+                    if not hasattr(obj.rabitq, "update_row_wal"):
+                        raise SRMSecurityError(
+                            f"WAL OP_UPDATE pre-quantized codec {vec_codec} requires ConformalRaBitQ.update_row_wal."
+                        )
+                    try:
+                        obj.rabitq.update_row_wal(rid, vec_codec, vec_payload)  # type: ignore[attr-defined]
+                    except (ValueError, TypeError) as exc:
+                        raise SRMSecurityError(f"Invalid WAL OP_UPDATE quantized blob: {exc}") from exc
+                else:
+                    raise SRMSecurityError(f"Unsupported WAL OP_UPDATE vector codec: {vec_codec}")
+                obj.vault.update(rid, str(op["val_text"]))
+                key_txt = str(op.get("key_text", op["val_text"]))
+                if obj.kbm25 is not None:
+                    obj.kbm25.update_row(rid, key_txt)
+                if obj.lexbloom is not None:
+                    obj.lexbloom.update_row(rid, key_txt)
+            else:
+                obj.vault.update(rid, str(op["val_text"]))
+            try:
+                obj.metadata.update_row(rid, metadata=op.get("meta_row"))
+            except (ValueError, TypeError) as exc:
+                raise SRMSecurityError(f"Invalid WAL OP_UPDATE metadata: {exc}") from exc
+            obj.tombstones.discard(rid)
+
+        elif code == WAL_OP_DELETE:
+            rid = int(op["rid"])
+            if rid < 0 or rid >= obj.n_records:
+                raise SRMSecurityError(f"WAL OP_DELETE rid {rid} out of range [0, {obj.n_records}).")
+            if rid not in obj.tombstones:
+                assert obj.vault is not None and obj.rabitq is not None
+                obj.vault.erase(rid)
+                obj.rabitq.erase_row(rid)
+                if obj.kbm25 is not None:
+                    obj.kbm25.erase_row(rid)
+                if obj.lexbloom is not None:
+                    obj.lexbloom.erase_row(rid)
+                obj.metadata.erase_row(rid)
+                obj.tombstones.add(rid)
+        else:
+            raise SRMSecurityError(f"Unknown WAL op code during replay: {code}")
 
 
 @dataclass
@@ -232,6 +518,14 @@ def _validate_srm_v2_payload_inner(tensors: dict[str, np.ndarray], meta: dict[st
     n_records = int(raw_n)
     if n_records < 0 or n_records > 50_000_000:
         raise SRMSecurityError(f"Invalid n_records in .srm header: {n_records}")
+    if "snapshot_epoch" in meta:
+        raw_ep = meta["snapshot_epoch"]
+        if isinstance(raw_ep, bool) or not isinstance(raw_ep, int) or raw_ep < 0:
+            raise SRMSecurityError(f"Invalid snapshot_epoch in .srm header: {raw_ep!r}")
+    if "wal_anchor_hex" in meta:
+        wa = meta["wal_anchor_hex"]
+        if not isinstance(wa, str) or len(bytes.fromhex(wa)) != 16:
+            raise SRMSecurityError("Invalid wal_anchor_hex in .srm header.")
 
     def _odd_factor(val: int) -> int:
         return val // (val & -val)
@@ -750,39 +1044,72 @@ class RecallMemory:
         editable_new_shards: bool = True,
         trust_remote_code: bool = False,
         allow_arbitrary_embedder: bool = False,
+        recover_torn_tail: bool = False,
+        expected_tip_hash: str | None = None,
     ) -> "RecallMemory":
         """One-line helper: load a pretrained HF LLM + embedder and attach a `.srm` v2 checkpoint."""
         from transformers import AutoTokenizer
 
         dev = device or ("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
-        # Authenticate and validate the .srm v2 file BEFORE downloading multi-GB HF models or embedders!
+        # Authenticate and validate the .srm v2 base + WAL BEFORE downloading multi-GB HF models or embedders!
         fmt_hdr, tensors_hdr, meta_hdr, env_hdr = load_srm_v2(
-            path, passphrase=passphrase, allow_unsafe_legacy_pickle=False, return_envelope=True
+            path,
+            passphrase=passphrase,
+            allow_unsafe_legacy_pickle=False,
+            return_envelope=True,
+            recover_torn_tail=recover_torn_tail,
         )
-        if fmt_hdr != "v2" or not isinstance(meta_hdr, dict):
-            raise SRMSecurityError("RecallMemory.load_pretrained only supports zero-pickle .srm v2 checkpoints.")
-        if meta_hdr.get("keyed"):
-            if secret_key is None:
-                raise SRMSecurityError(
-                    "This .srm checkpoint was saved with a secret_key. Pass `secret_key=...` to load_pretrained()."
-                )
-            fs_hex = meta_hdr.get("file_salt_hex")
-            fs_bytes = None
-            if fs_hex is not None:
-                try:
-                    fs_bytes = bytes.fromhex(str(fs_hex))
-                except ValueError as exc:
-                    raise SRMSecurityError("Malformed file_salt_hex in .srm header.") from exc
-            derived_hdr = derive_secret_params(secret_key, file_salt=fs_bytes)
-            if not verify_key_check_tag(derived_hdr["key_check"], meta_hdr.get("key_check") or ""):
-                raise SRMSecurityError("Invalid secret_key or missing key_check for keyed .srm checkpoint.")
-            if not verify_srm_v2_mac(
-                derived_hdr["tier2_mac_key"], tensors_hdr, env_hdr.get("srm_meta_json"), env_hdr.get("srm_mac")
-            ):
-                raise SRMSecurityError("Tier-2 manifest MAC verification failed: .srm checkpoint was tampered with.")
-        elif secret_key is not None:
-            raise SRMSecurityError("This .srm checkpoint was saved unkeyed; omit secret_key when loading.")
-        _validate_srm_v2_payload(tensors_hdr, meta_hdr)
+        try:
+            if fmt_hdr != "v2" or not isinstance(meta_hdr, dict):
+                raise SRMSecurityError("RecallMemory.load_pretrained only supports zero-pickle .srm v2 checkpoints.")
+            derived_hdr = None
+            if meta_hdr.get("keyed"):
+                if secret_key is None:
+                    raise SRMSecurityError(
+                        "This .srm checkpoint was saved with a secret_key. Pass `secret_key=...` to load_pretrained()."
+                    )
+                fs_hex = meta_hdr.get("file_salt_hex")
+                fs_bytes = None
+                if fs_hex is not None:
+                    try:
+                        fs_bytes = bytes.fromhex(str(fs_hex))
+                    except ValueError as exc:
+                        raise SRMSecurityError("Malformed file_salt_hex in .srm header.") from exc
+                derived_hdr = derive_secret_params(secret_key, file_salt=fs_bytes)
+                if not verify_key_check_tag(derived_hdr["key_check"], meta_hdr.get("key_check") or ""):
+                    raise SRMSecurityError("Invalid secret_key or missing key_check for keyed .srm checkpoint.")
+                if not verify_srm_v2_mac(
+                    derived_hdr["tier2_mac_key"], tensors_hdr, env_hdr.get("srm_meta_json"), env_hdr.get("srm_mac")
+                ):
+                    raise SRMSecurityError("Tier-2 manifest MAC verification failed: .srm checkpoint was tampered with.")
+            elif secret_key is not None:
+                raise SRMSecurityError("This .srm checkpoint was saved unkeyed; omit secret_key when loading.")
+            _validate_srm_v2_payload(tensors_hdr, meta_hdr)
+
+            wal_enc_k, wal_imk, wal_sec_flags = derive_wal_keys(
+                scrypt_key=env_hdr.get("scrypt_key"),
+                t2_wal_enc_key=derived_hdr["wal_enc_key"] if derived_hdr is not None else None,
+                t2_wal_inner_mac_key=derived_hdr["wal_inner_mac_key"] if derived_hdr is not None else None,
+                file_anchor_salt=env_hdr["file_anchor_salt"],
+                snapshot_epoch=int(env_hdr["snapshot_epoch"]),
+            )
+            wal_res_hdr = read_wal_frames(
+                path,
+                start_offset=int(env_hdr["base_end"]),
+                file_size=int(env_hdr["file_size"]),
+                file_anchor_salt=env_hdr["file_anchor_salt"],
+                snapshot_epoch=int(env_hdr["snapshot_epoch"]),
+                base_h0=env_hdr["base_h0"],
+                wal_enc_key=wal_enc_k,
+                inner_t2_mac_key=wal_imk,
+                expected_security_flags=wal_sec_flags,
+                recover_torn_tail=recover_torn_tail,
+                expected_tip_hash=expected_tip_hash,
+            )
+            if wal_res_hdr.frame_count > 0 and str(meta_hdr.get("backend", "1bit")) != "zstd":
+                raise SRMSecurityError("Encrypted WAL frames are only supported on backend='zstd' checkpoints.")
+        finally:
+            zero_bytearray(env_hdr.get("scrypt_key"))
 
         saved_kdim = meta_hdr.get("key_dim")
         if saved_kdim is None and isinstance(meta_hdr.get("bank"), dict):
@@ -814,6 +1141,8 @@ class RecallMemory:
             secret_key=secret_key,
             strict_model_check=strict_model_check,
             editable_new_shards=editable_new_shards,
+            recover_torn_tail=recover_torn_tail,
+            expected_tip_hash=expected_tip_hash,
         )
 
     def _cached_tok_emb(self, text: str) -> torch.Tensor:
@@ -939,7 +1268,11 @@ class RecallMemory:
                 ivf_nprobe=self._ivf_nprobe,
             )
 
-        u_canon = self.rabitq.add_batch(raw_keys)
+        u_canon = _rabitq_add_batch(
+            self.rabitq,
+            raw_keys,
+            return_anchors=(self.backend == "1bit" and not self.use_orthogonal_keys),
+        )
         if self.mode == "facts" and not self._conformal_calibrated and len(keys_txt) >= 10:
             self.rabitq.calibrate_conformal(raw_keys, start_id=start_id)
             self._conformal_calibrated = True
@@ -1954,28 +2287,53 @@ class RecallMemory:
         tensors: dict[str, np.ndarray] = {}
         bank_meta: dict[str, Any] | None = None
         vault_meta: dict[str, Any] | None = None
-        if self.backend == "1bit":
-            assert self.bank is not None
-            bt, bank_meta = self.bank.export_tensors(omit_seed=omit_keyed_seeds)
-            tensors.update(bt)
-        else:
-            assert self.vault is not None
-            vt, vault_meta = self.vault.export_tensors()
-            tensors.update(vt)
-
         rabitq_meta: dict[str, Any] | None = None
-        if self.rabitq is not None:
-            rq_t, rabitq_meta = self.rabitq.export_tensors(omit_seed=omit_keyed_seeds)
-            tensors.update(rq_t)
-
         lex_meta: dict[str, Any] | None = None
         kbm25_meta: dict[str, Any] | None = None
-        if self.kbm25 is not None:
-            kt, kbm25_meta = self.kbm25.export_tensors(omit_salt=omit_keyed_seeds)
-            tensors.update(kt)
-        elif self.lexbloom is not None:
-            lt, lex_meta = self.lexbloom.export_tensors(omit_seed=omit_keyed_seeds)
-            tensors.update(lt)
+
+        if self.backend == "zstd" and self.n_records >= 256:
+            assert self.vault is not None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                f_vault = pool.submit(self.vault.export_tensors)
+                f_rq = pool.submit(self.rabitq.export_tensors, omit_keyed_seeds) if self.rabitq is not None else None
+                if self.kbm25 is not None:
+                    f_lex = pool.submit(self.kbm25.export_tensors, omit_keyed_seeds)
+                elif self.lexbloom is not None:
+                    f_lex = pool.submit(self.lexbloom.export_tensors, omit_keyed_seeds)
+                else:
+                    f_lex = None
+                vt, vault_meta = f_vault.result()
+                tensors.update(vt)
+                if f_rq is not None:
+                    rq_t, rabitq_meta = f_rq.result()
+                    tensors.update(rq_t)
+                if f_lex is not None:
+                    if self.kbm25 is not None:
+                        kt, kbm25_meta = f_lex.result()
+                        tensors.update(kt)
+                    else:
+                        lt, lex_meta = f_lex.result()
+                        tensors.update(lt)
+        else:
+            if self.backend == "1bit":
+                assert self.bank is not None
+                bt, bank_meta = self.bank.export_tensors(omit_seed=omit_keyed_seeds)
+                tensors.update(bt)
+            else:
+                assert self.vault is not None
+                vt, vault_meta = self.vault.export_tensors()
+                tensors.update(vt)
+
+            if self.rabitq is not None:
+                rq_t, rabitq_meta = self.rabitq.export_tensors(omit_seed=omit_keyed_seeds)
+                tensors.update(rq_t)
+
+            if self.kbm25 is not None:
+                kt, kbm25_meta = self.kbm25.export_tensors(omit_salt=omit_keyed_seeds)
+                tensors.update(kt)
+            elif self.lexbloom is not None:
+                lt, lex_meta = self.lexbloom.export_tensors(omit_seed=omit_keyed_seeds)
+                tensors.update(lt)
 
         meta_t, meta_cols = self.metadata.export_tensors()
         tensors.update(meta_t)
@@ -1984,7 +2342,7 @@ class RecallMemory:
             tensors["tombstones"] = np.array(sorted(self.tombstones), dtype=np.int64)
 
         header_meta: dict[str, Any] = {
-            "version": "1.0.0",
+            "version": "1.1.0",
             "backend": self.backend,
             "mode": self.mode,
             "two_tier": self.two_tier,
@@ -2015,18 +2373,31 @@ class RecallMemory:
             header_meta["ortho_key_seed"] = self.ortho_key_seed
         return tensors, header_meta
 
-    def save_bytes(self, passphrase: str | bytes | None = None) -> bytes:
+    def save_bytes(self, passphrase: str | bytes | None = None, *, compat_v10: bool = False) -> bytes:
         """Serialize safe zero-pickle `.srm` v2 bytes in memory (zero temporary files)."""
         # Always omit derived seeds when keyed (consistent with RecallStore!) so secret_key is always enforced.
         omit_seeds = bool(self._is_keyed)
         tensors, header_meta = self._build_srm_v2_payload(omit_keyed_seeds=omit_seeds)
-        return save_srm_v2_bytes(tensors=tensors, metadata=header_meta, passphrase=passphrase, mac_key=self._tier2_mac_key)
+        return save_srm_v2_bytes(
+            tensors=tensors,
+            metadata=header_meta,
+            passphrase=passphrase,
+            mac_key=self._tier2_mac_key,
+            compat_v10=compat_v10,
+        )
 
-    def save(self, path: str | pathlib.Path, passphrase: str | bytes | None = None) -> None:
+    def save(self, path: str | pathlib.Path, passphrase: str | bytes | None = None, *, compat_v10: bool = False) -> None:
         """Atomically save a safe zero-pickle `.srm` v2 (`safetensors`) checkpoint (optionally AES-256-GCM encrypted)."""
         omit_seeds = bool(self._is_keyed)
         tensors, header_meta = self._build_srm_v2_payload(omit_keyed_seeds=omit_seeds)
-        save_srm_v2(path, tensors=tensors, metadata=header_meta, passphrase=passphrase, mac_key=self._tier2_mac_key)
+        save_srm_v2(
+            path,
+            tensors=tensors,
+            metadata=header_meta,
+            passphrase=passphrase,
+            mac_key=self._tier2_mac_key,
+            compat_v10=compat_v10,
+        )
 
     @classmethod
     def load(
@@ -2041,264 +2412,299 @@ class RecallMemory:
         allow_unsafe_legacy_pickle: bool = False,
         strict_model_check: bool = True,
         editable_new_shards: bool = True,
+        recover_torn_tail: bool = False,
+        expected_tip_hash: str | None = None,
     ) -> "RecallMemory":
-        """Load a safe `.srm` v2 (`safetensors` or AES-256-GCM encrypted) checkpoint.
+        """Load a safe `.srm` v2 (`safetensors` or AES-256-GCM encrypted + optional `SRMW` WAL) checkpoint.
 
         - Legacy v1 pickle checkpoints are REJECTED by default (`allow_unsafe_legacy_pickle=False`).
         - Keyed checkpoints (`secret_key=...` at creation) require the matching `secret_key` when saved unencrypted.
-        - Validates all tensor shapes, dtypes, finite values, shard bounds, and model fingerprint BEFORE allocating.
+        - Validates all tensor shapes, dtypes, finite values, shard bounds, model fingerprint, and WAL MACs BEFORE allocating.
         """
         fmt, tensors, meta, env = load_srm_v2(
             path,
             passphrase=passphrase,
             allow_unsafe_legacy_pickle=allow_unsafe_legacy_pickle,
             return_envelope=True,
+            recover_torn_tail=recover_torn_tail,
         )
+        try:
+            dev = device or ("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
 
-        dev = device or ("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
-
-        if fmt == "v1_legacy":
-            sd = meta
-            bsd = sd["bank"]
-            rq_sd = sd.get("rabitq")
-            lex_sd = sd.get("lexbloom")
-            obj = cls(
-                model=model,
-                tokenizer=tokenizer,
-                embedder=embedder,
-                key_dim=int(bsd["key_dim"]),
-                mode=str(sd["mode"]),
-                backend="1bit",
-                two_tier=bool(sd.get("two_tier", False)),
-                use_orthogonal_keys=bool(sd.get("use_orthogonal_keys", False)),
-                n_shards=int(bsd["n_shards"]),
-                d_in=int(bsd["d_in"]),
-                d_val=int(bsd["d_val"]),
-                max_slots=int(bsd["max_slots"]),
-                key_bits=int(rq_sd["key_bits"]) if rq_sd is not None else sd.get("key_bits"),
-                lexbloom_bits=int(lex_sd["n_bits"]) if lex_sd is not None else 1024,
-                seed=int(bsd["seed"]),
-                ortho_key_seed=int(sd.get("ortho_key_seed", 202601)),
-                lexbloom_salt=bytes(lex_sd["salt"]) if (lex_sd is not None and "salt" in lex_sd) else None,
-                device=dev,
-                editable=False,
-                auto_grow=bool(bsd.get("auto_grow", True)),
-                max_tokens_per_shard=int(bsd.get("max_tokens_per_shard", 115_000)),
-                _skip_bank_init=True,
-            )
-            obj.bank = Packed1BitBank.from_compact_state(bsd, device=dev, keep_accum="none")
-            if editable_new_shards:
-                obj.bank.keep_accum = "cpu"
-                obj.bank.W_accum_cpu = [
-                    None if sealed else torch.zeros((obj.d_val, obj.d_in), dtype=torch.float32, device="cpu")
-                    for sealed in obj.bank.shard_sealed
-                ]
-            obj.rabitq = ConformalRaBitQ.from_state_dict(rq_sd, device=dev) if rq_sd is not None else None
-            obj.lexbloom = ZeroPlaintextLexBloom.from_state_dict(lex_sd, device=dev) if lex_sd is not None else None
-            obj.tombstones = set(int(x) for x in sd.get("tombstones", []))
-            obj.n_records = int(sd["n_records"])
-            if obj.rabitq is not None and obj.tombstones:
+            if fmt == "v1_legacy":
+                sd = meta
+                bsd = sd["bank"]
+                rq_sd = sd.get("rabitq")
+                lex_sd = sd.get("lexbloom")
+                obj = cls(
+                    model=model,
+                    tokenizer=tokenizer,
+                    embedder=embedder,
+                    key_dim=int(bsd["key_dim"]),
+                    mode=str(sd["mode"]),
+                    backend="1bit",
+                    two_tier=bool(sd.get("two_tier", False)),
+                    use_orthogonal_keys=bool(sd.get("use_orthogonal_keys", False)),
+                    n_shards=int(bsd["n_shards"]),
+                    d_in=int(bsd["d_in"]),
+                    d_val=int(bsd["d_val"]),
+                    max_slots=int(bsd["max_slots"]),
+                    key_bits=int(rq_sd["key_bits"]) if rq_sd is not None else sd.get("key_bits"),
+                    lexbloom_bits=int(lex_sd["n_bits"]) if lex_sd is not None else 1024,
+                    seed=int(bsd["seed"]),
+                    ortho_key_seed=int(sd.get("ortho_key_seed", 202601)),
+                    lexbloom_salt=bytes(lex_sd["salt"]) if (lex_sd is not None and "salt" in lex_sd) else None,
+                    device=dev,
+                    editable=False,
+                    auto_grow=bool(bsd.get("auto_grow", True)),
+                    max_tokens_per_shard=int(bsd.get("max_tokens_per_shard", 115_000)),
+                    _skip_bank_init=True,
+                )
+                obj.bank = Packed1BitBank.from_compact_state(bsd, device=dev, keep_accum="none")
+                if editable_new_shards:
+                    obj.bank.keep_accum = "cpu"
+                    obj.bank.W_accum_cpu = [
+                        None if sealed else torch.zeros((obj.d_val, obj.d_in), dtype=torch.float32, device="cpu")
+                        for sealed in obj.bank.shard_sealed
+                    ]
+                obj.rabitq = ConformalRaBitQ.from_state_dict(rq_sd, device=dev) if rq_sd is not None else None
+                obj.lexbloom = ZeroPlaintextLexBloom.from_state_dict(lex_sd, device=dev) if lex_sd is not None else None
+                obj.tombstones = set(int(x) for x in sd.get("tombstones", []))
+                obj.n_records = int(sd["n_records"])
+                if obj.rabitq is not None and obj.tombstones:
+                    for tid in obj.tombstones:
+                        if 0 <= tid < obj.rabitq.n_entries:
+                            obj.rabitq.erased_mask[tid] = True
+                obj.metadata = ColumnarMetadataStore()
+                obj.metadata.add_batch(obj.n_records)
                 for tid in obj.tombstones:
-                    if 0 <= tid < obj.rabitq.n_entries:
-                        obj.rabitq.erased_mask[tid] = True
-            obj.metadata = ColumnarMetadataStore()
-            obj.metadata.add_batch(obj.n_records)
-            for tid in obj.tombstones:
-                if 0 <= tid < obj.n_records:
-                    obj.metadata.erase_row(tid)
-            return obj
+                    if 0 <= tid < obj.n_records:
+                        obj.metadata.erase_row(tid)
+                return obj
 
-        # 1. Verify keyed checkpoint credentials & Tier-2 manifest MAC BEFORE trusting headers or allocating!
-        if not isinstance(meta, dict):
-            raise SRMSecurityError("Invalid .srm metadata root (expected dict).")
-        derived_sec: dict[str, Any] | None = None
-        file_salt: bytes | None = None
-        if meta.get("keyed"):
-            if secret_key is None:
+            # 1. Verify keyed checkpoint credentials & Tier-2 manifest MAC BEFORE trusting headers or allocating!
+            if not isinstance(meta, dict):
+                raise SRMSecurityError("Invalid .srm metadata root (expected dict).")
+            derived_sec: dict[str, Any] | None = None
+            file_salt: bytes | None = None
+            if meta.get("keyed"):
+                if secret_key is None:
+                    raise SRMSecurityError(
+                        "This .srm checkpoint was saved with a secret_key. Pass `secret_key=...` to RecallMemory.load()."
+                    )
+                fs_hex = meta.get("file_salt_hex")
+                if fs_hex is not None:
+                    try:
+                        file_salt = bytes.fromhex(str(fs_hex))
+                    except ValueError as exc:
+                        raise SRMSecurityError("Malformed file_salt_hex in .srm header.") from exc
+                derived_sec = derive_secret_params(secret_key, file_salt=file_salt)
+                saved_tag = meta.get("key_check")
+                if not verify_key_check_tag(derived_sec["key_check"], saved_tag or ""):
+                    raise SRMSecurityError("Invalid secret_key or missing key_check for keyed .srm checkpoint.")
+                saved_mac = env.get("srm_mac")
+                if not verify_srm_v2_mac(
+                    derived_sec["tier2_mac_key"], tensors, env.get("srm_meta_json"), saved_mac
+                ):
+                    raise SRMSecurityError("Tier-2 manifest MAC verification failed: .srm checkpoint was tampered with.")
+            elif secret_key is not None:
                 raise SRMSecurityError(
-                    "This .srm checkpoint was saved with a secret_key. Pass `secret_key=...` to RecallMemory.load()."
+                    "This .srm checkpoint was saved unkeyed, but a secret_key was supplied. Omit secret_key or re-save with secret_key."
                 )
-            fs_hex = meta.get("file_salt_hex")
-            if fs_hex is not None:
-                try:
-                    file_salt = bytes.fromhex(str(fs_hex))
-                except ValueError as exc:
-                    raise SRMSecurityError("Malformed file_salt_hex in .srm header.") from exc
-            derived_sec = derive_secret_params(secret_key, file_salt=file_salt)
-            saved_tag = meta.get("key_check")
-            if not verify_key_check_tag(derived_sec["key_check"], saved_tag or ""):
-                raise SRMSecurityError("Invalid secret_key or missing key_check for keyed .srm checkpoint.")
-            saved_mac = env.get("srm_mac")
-            if not verify_srm_v2_mac(
-                derived_sec["tier2_mac_key"], tensors, env.get("srm_meta_json"), saved_mac
-            ):
-                raise SRMSecurityError("Tier-2 manifest MAC verification failed: .srm checkpoint was tampered with.")
-        elif secret_key is not None:
-            raise SRMSecurityError(
-                "This .srm checkpoint was saved unkeyed, but a secret_key was supplied. Omit secret_key or re-save with secret_key."
+
+            # 2. Strict schema, shape, dtype, finite, and bounds validation BEFORE allocating any memory!
+            _validate_srm_v2_payload(tensors, meta)
+            backend = str(meta.get("backend", "1bit"))
+
+            # 2b. Authenticate and decode any appended `SRMW` WAL frames (also verifies `expected_tip_hash`)!
+            wal_enc_k, wal_imk, wal_sec_flags = derive_wal_keys(
+                scrypt_key=env.get("scrypt_key"),
+                t2_wal_enc_key=derived_sec["wal_enc_key"] if derived_sec is not None else None,
+                t2_wal_inner_mac_key=derived_sec["wal_inner_mac_key"] if derived_sec is not None else None,
+                file_anchor_salt=env["file_anchor_salt"],
+                snapshot_epoch=int(env["snapshot_epoch"]),
             )
+            wal_res = read_wal_frames(
+                path,
+                start_offset=int(env["base_end"]),
+                file_size=int(env["file_size"]),
+                file_anchor_salt=env["file_anchor_salt"],
+                snapshot_epoch=int(env["snapshot_epoch"]),
+                base_h0=env["base_h0"],
+                wal_enc_key=wal_enc_k,
+                inner_t2_mac_key=wal_imk,
+                expected_security_flags=wal_sec_flags,
+                recover_torn_tail=recover_torn_tail,
+                expected_tip_hash=expected_tip_hash,
+            )
+            if wal_res.frame_count > 0 and backend != "zstd":
+                raise SRMSecurityError("Encrypted WAL frames are only supported on backend='zstd' checkpoints.")
 
-        # 2. Strict schema, shape, dtype, finite, and bounds validation BEFORE allocating any memory!
-        _validate_srm_v2_payload(tensors, meta)
-        backend = str(meta.get("backend", "1bit"))
-
-        # 3. Verify model + embedder compatibility BEFORE allocating buffers
-        if strict_model_check:
-            saved_emb_id = meta.get("embedder_id")
-            cur_emb_id = getattr(embedder, "model_id", None)
-            if saved_emb_id and cur_emb_id and saved_emb_id != cur_emb_id:
-                raise ValueError(
-                    f"Checkpoint embedder ({saved_emb_id!r}) does not match current embedder ({cur_emb_id!r}). "
-                    f"Pass embedder_id={saved_emb_id!r} (or strict_model_check=False to override)."
-                )
-            # Only `1bit` checkpoints are bound to a specific base LLM embedding table!
-            # `zstd` checkpoints store lossless UTF-8 payloads and are 100% model-agnostic.
-            if backend == "1bit":
-                E_raw = model.get_input_embeddings().weight.detach()
-                saved_v = meta.get("vocab_size")
-                saved_d = meta.get("embed_dim")
-                if saved_v is not None and int(E_raw.shape[0]) != int(saved_v):
+            # 3. Verify model + embedder compatibility BEFORE allocating buffers
+            if strict_model_check:
+                saved_emb_id = meta.get("embedder_id")
+                cur_emb_id = getattr(embedder, "model_id", None)
+                if saved_emb_id and cur_emb_id and saved_emb_id != cur_emb_id:
                     raise ValueError(
-                        f"Checkpoint vocab_size ({saved_v}) does not match target model vocab_size ({E_raw.shape[0]}). "
-                        "Load this .srm checkpoint with the matching LLM family, or pass strict_model_check=False."
+                        f"Checkpoint embedder ({saved_emb_id!r}) does not match current embedder ({cur_emb_id!r}). "
+                        f"Pass embedder_id={saved_emb_id!r} (or strict_model_check=False to override)."
                     )
-                if saved_d is not None and int(E_raw.shape[1]) != int(saved_d):
-                    raise ValueError(
-                        f"Checkpoint embed_dim ({saved_d}) does not match target model embed_dim ({E_raw.shape[1]})."
-                    )
-                saved_fp = meta.get("embed_fingerprint")
-                if saved_fp is not None and str(saved_fp).startswith("v2_"):
-                    cur_fp = _model_embed_fingerprint(E_raw)
-                    if saved_fp != cur_fp:
+                if backend == "1bit":
+                    E_raw = model.get_input_embeddings().weight.detach()
+                    saved_v = meta.get("vocab_size")
+                    saved_d = meta.get("embed_dim")
+                    if saved_v is not None and int(E_raw.shape[0]) != int(saved_v):
                         raise ValueError(
-                            f"Checkpoint embed_fingerprint ({saved_fp}) does not match target model ({cur_fp}). "
-                            "Load with the exact matching base model weights, or pass strict_model_check=False."
+                            f"Checkpoint vocab_size ({saved_v}) does not match target model vocab_size ({E_raw.shape[0]}). "
+                            "Load this .srm checkpoint with the matching LLM family, or pass strict_model_check=False."
                         )
+                    if saved_d is not None and int(E_raw.shape[1]) != int(saved_d):
+                        raise ValueError(
+                            f"Checkpoint embed_dim ({saved_d}) does not match target model embed_dim ({E_raw.shape[1]})."
+                        )
+                    saved_fp = meta.get("embed_fingerprint")
+                    if saved_fp is not None and str(saved_fp).startswith("v2_"):
+                        cur_fp = _model_embed_fingerprint(E_raw)
+                        if saved_fp != cur_fp:
+                            raise ValueError(
+                                f"Checkpoint embed_fingerprint ({saved_fp}) does not match target model ({cur_fp}). "
+                                "Load with the exact matching base model weights, or pass strict_model_check=False."
+                            )
 
-        rq_meta = meta.get("rabitq")
-        lex_meta = meta.get("lexbloom")
-        ortho_seed = int(derived_sec["ortho_key_seed"]) if derived_sec is not None else int(meta.get("ortho_key_seed", 202601))
-        rq_seed = (
-            int(derived_sec["rabitq_seed"])
-            if derived_sec is not None
-            else (int(rq_meta["seed"]) if (rq_meta and "seed" in rq_meta) else 777)
-        )
-        lex_salt = (
-            bytes(derived_sec["lexbloom_salt"])
-            if derived_sec is not None
-            else (bytes.fromhex(lex_meta["salt_hex"]) if (lex_meta and "salt_hex" in lex_meta) else None)
-        )
-        saved_kb = meta.get("key_bits")
-        if saved_kb is None and rq_meta is not None:
-            saved_kb = int(rq_meta["key_bits"])
+            rq_meta = meta.get("rabitq")
+            lex_meta = meta.get("lexbloom")
+            ortho_seed = int(derived_sec["ortho_key_seed"]) if derived_sec is not None else int(meta.get("ortho_key_seed", 202601))
+            rq_seed = (
+                int(derived_sec["rabitq_seed"])
+                if derived_sec is not None
+                else (int(rq_meta["seed"]) if (rq_meta and "seed" in rq_meta) else 777)
+            )
+            lex_salt = (
+                bytes(derived_sec["lexbloom_salt"])
+                if derived_sec is not None
+                else (bytes.fromhex(lex_meta["salt_hex"]) if (lex_meta and "salt_hex" in lex_meta) else None)
+            )
+            saved_kb = meta.get("key_bits")
+            if saved_kb is None and rq_meta is not None:
+                saved_kb = int(rq_meta["key_bits"])
 
-        if backend == "1bit":
-            bsd = meta["bank"]
-            bank_seed = int(derived_sec["bank_seed"]) if derived_sec is not None else int(bsd["seed"])
-            obj = cls(
-                model=model,
-                tokenizer=tokenizer,
-                embedder=embedder,
-                key_dim=int(bsd["key_dim"]),
-                mode=str(meta["mode"]),
-                backend="1bit",
-                two_tier=bool(meta.get("two_tier", False)),
-                use_orthogonal_keys=bool(meta.get("use_orthogonal_keys", False)),
-                n_shards=int(bsd["n_shards"]),
-                d_in=int(bsd["d_in"]),
-                d_val=int(bsd["d_val"]),
-                max_slots=int(bsd["max_slots"]),
-                key_bits=int(saved_kb) if saved_kb is not None else None,
-                lexbloom_bits=int(lex_meta["n_bits"]) if lex_meta is not None else int(meta.get("lexbloom_bits", 1024)),
-                seed=bank_seed,
-                ortho_key_seed=ortho_seed,
-                rabitq_seed=rq_seed,
-                lexbloom_salt=lex_salt,
-                secret_key=secret_key,
-                device=dev,
-                editable=False,
-                auto_grow=bool(bsd.get("auto_grow", True)),
-                max_tokens_per_shard=int(bsd.get("max_tokens_per_shard", 115_000)),
-                _skip_bank_init=True,
-                _file_salt=file_salt,
+            if backend == "1bit":
+                bsd = meta["bank"]
+                bank_seed = int(derived_sec["bank_seed"]) if derived_sec is not None else int(bsd["seed"])
+                obj = cls(
+                    model=model,
+                    tokenizer=tokenizer,
+                    embedder=embedder,
+                    key_dim=int(bsd["key_dim"]),
+                    mode=str(meta["mode"]),
+                    backend="1bit",
+                    two_tier=bool(meta.get("two_tier", False)),
+                    use_orthogonal_keys=bool(meta.get("use_orthogonal_keys", False)),
+                    n_shards=int(bsd["n_shards"]),
+                    d_in=int(bsd["d_in"]),
+                    d_val=int(bsd["d_val"]),
+                    max_slots=int(bsd["max_slots"]),
+                    key_bits=int(saved_kb) if saved_kb is not None else None,
+                    lexbloom_bits=int(lex_meta["n_bits"]) if lex_meta is not None else int(meta.get("lexbloom_bits", 1024)),
+                    seed=bank_seed,
+                    ortho_key_seed=ortho_seed,
+                    rabitq_seed=rq_seed,
+                    lexbloom_salt=lex_salt,
+                    secret_key=secret_key,
+                    device=dev,
+                    editable=False,
+                    auto_grow=bool(bsd.get("auto_grow", True)),
+                    max_tokens_per_shard=int(bsd.get("max_tokens_per_shard", 115_000)),
+                    _skip_bank_init=True,
+                    _file_salt=file_salt,
+                )
+                obj._is_keyed = bool(meta.get("keyed", False))
+                obj._file_salt = file_salt
+                obj._key_check = meta.get("key_check")
+                obj._tier2_mac_key = bytes(derived_sec["tier2_mac_key"]) if derived_sec is not None else None
+                obj.bank = Packed1BitBank.from_tensors(tensors, bsd, device=dev, keep_accum="none", seed_override=bank_seed)
+                if editable_new_shards:
+                    obj.bank.keep_accum = "cpu"
+                    obj.bank.W_accum_cpu = [
+                        None if sealed else torch.zeros((obj.d_val, obj.d_in), dtype=torch.float32, device="cpu")
+                        for sealed in obj.bank.shard_sealed
+                    ]
+            else:
+                vmeta = meta["vault"]
+                vault_key = bytes(derived_sec["vault_aead_key"]) if derived_sec is not None else None
+                obj = cls(
+                    model=model,
+                    tokenizer=tokenizer,
+                    embedder=embedder,
+                    key_dim=int(meta["key_dim"]),
+                    mode=str(meta["mode"]),
+                    backend="zstd",
+                    two_tier=bool(meta.get("two_tier", False)),
+                    use_orthogonal_keys=bool(meta.get("use_orthogonal_keys", False)),
+                    max_slots=int(meta.get("max_slots", 320)),
+                    key_bits=int(saved_kb) if saved_kb is not None else None,
+                    lexbloom_bits=int(lex_meta["n_bits"]) if lex_meta is not None else int(meta.get("lexbloom_bits", 1024)),
+                    zstd_block_size=int(vmeta["block_size"]),
+                    zstd_level=int(vmeta.get("zstd_level", 9)),
+                    ortho_key_seed=ortho_seed,
+                    rabitq_seed=rq_seed,
+                    lexbloom_salt=lex_salt,
+                    secret_key=secret_key,
+                    device=dev,
+                    editable=True,
+                    _skip_bank_init=True,
+                    _file_salt=file_salt,
+                )
+                obj._is_keyed = bool(meta.get("keyed", False))
+                obj._file_salt = file_salt
+                obj._key_check = meta.get("key_check")
+                obj._tier2_mac_key = bytes(derived_sec["tier2_mac_key"]) if derived_sec is not None else None
+                obj.vault = EncryptedZstdVault.from_tensors(tensors, vmeta, aead_key=vault_key)
+
+            obj.rabitq = (
+                ConformalRaBitQ.from_tensors(tensors, rq_meta, device=dev, seed_override=rq_seed)
+                if rq_meta is not None
+                else None
             )
-            obj._is_keyed = bool(meta.get("keyed", False))
-            obj._file_salt = file_salt
-            obj._key_check = meta.get("key_check")
-            obj._tier2_mac_key = bytes(derived_sec["tier2_mac_key"]) if derived_sec is not None else None
-            obj.bank = Packed1BitBank.from_tensors(tensors, bsd, device=dev, keep_accum="none", seed_override=bank_seed)
-            if editable_new_shards:
-                obj.bank.keep_accum = "cpu"
-                obj.bank.W_accum_cpu = [
-                    None if sealed else torch.zeros((obj.d_val, obj.d_in), dtype=torch.float32, device="cpu")
-                    for sealed in obj.bank.shard_sealed
-                ]
-        else:
-            vmeta = meta["vault"]
-            vault_key = bytes(derived_sec["vault_aead_key"]) if derived_sec is not None else None
-            obj = cls(
-                model=model,
-                tokenizer=tokenizer,
-                embedder=embedder,
-                key_dim=int(meta["key_dim"]),
-                mode=str(meta["mode"]),
-                backend="zstd",
-                two_tier=bool(meta.get("two_tier", False)),
-                use_orthogonal_keys=bool(meta.get("use_orthogonal_keys", False)),
-                max_slots=int(meta.get("max_slots", 320)),
-                key_bits=int(saved_kb) if saved_kb is not None else None,
-                lexbloom_bits=int(lex_meta["n_bits"]) if lex_meta is not None else int(meta.get("lexbloom_bits", 1024)),
-                zstd_block_size=int(vmeta["block_size"]),
-                zstd_level=int(vmeta.get("zstd_level", 9)),
-                ortho_key_seed=ortho_seed,
-                rabitq_seed=rq_seed,
-                lexbloom_salt=lex_salt,
-                secret_key=secret_key,
-                device=dev,
-                editable=True,
-                _skip_bank_init=True,
-                _file_salt=file_salt,
-            )
-            obj._is_keyed = bool(meta.get("keyed", False))
-            obj._file_salt = file_salt
-            obj._key_check = meta.get("key_check")
-            obj._tier2_mac_key = bytes(derived_sec["tier2_mac_key"]) if derived_sec is not None else None
-            obj.vault = EncryptedZstdVault.from_tensors(tensors, vmeta, aead_key=vault_key)
-        obj.rabitq = (
-            ConformalRaBitQ.from_tensors(tensors, rq_meta, device=dev, seed_override=rq_seed)
-            if rq_meta is not None
-            else None
-        )
-        kbm25_meta = meta.get("kbm25")
-        if kbm25_meta is not None:
+            kbm25_meta = meta.get("kbm25")
             kbm_salt = (
                 hashlib.blake2b(bytes(derived_sec["lexbloom_salt"]) + b":kbm25", digest_size=32).digest()
                 if derived_sec is not None
                 else None
             )
-            obj.kbm25 = KeyedBM25.from_tensors(tensors, kbm25_meta, key_salt=kbm_salt, device=dev)
-            obj.lexbloom = None
-        elif lex_meta is not None and ("lexbloom.bitsliced_zstd" in tensors or "lexbloom.packed" in tensors):
-            obj.lexbloom = ZeroPlaintextLexBloom.from_tensors(
-                tensors, lex_meta, device=dev, salt_override=lex_salt, n_records=int(meta["n_records"])
-            )
-            obj.kbm25 = None
-        elif obj.mode == "documents":
-            obj.lexbloom = ZeroPlaintextLexBloom(
-                n_bits=obj.lexbloom_bits,
-                salt=lex_salt if lex_salt is not None else b"simeron-lexbloom-v4",
-                device=dev,
-            )
-            obj.kbm25 = None
-        else:
-            obj.lexbloom = None
-            obj.kbm25 = None
+            if kbm25_meta is not None:
+                obj.kbm25 = KeyedBM25.from_tensors(tensors, kbm25_meta, key_salt=kbm_salt, device=dev)
+                obj.lexbloom = None
+            elif lex_meta is not None and ("lexbloom.bitsliced_zstd" in tensors or "lexbloom.packed" in tensors):
+                obj.lexbloom = ZeroPlaintextLexBloom.from_tensors(
+                    tensors, lex_meta, device=dev, salt_override=lex_salt, n_records=int(meta["n_records"])
+                )
+                obj.kbm25 = None
+            elif obj.mode == "documents":
+                if meta.get("lexical_mode") == "bm25":
+                    obj.kbm25 = KeyedBM25(key_salt=kbm_salt, device=dev)
+                    obj.lexbloom = None
+                else:
+                    obj.lexbloom = ZeroPlaintextLexBloom(
+                        n_bits=obj.lexbloom_bits,
+                        salt=lex_salt if lex_salt is not None else b"simeron-lexbloom-v4",
+                        device=dev,
+                    )
+                    obj.kbm25 = None
+            else:
+                obj.lexbloom = None
+                obj.kbm25 = None
 
-        obj.n_records = int(meta["n_records"])
-        obj._conformal_calibrated = bool(obj.rabitq is not None and obj.n_records >= 10)
-        obj.tombstones = set(int(x) for x in tensors["tombstones"].tolist()) if "tombstones" in tensors else set()
-        meta_salt = bytes(derived_sec["meta_salt"]) if derived_sec is not None else None
-        obj.metadata = ColumnarMetadataStore.from_tensors(
-            tensors, meta.get("metadata_cols", []), n_records=obj.n_records, str_salt=meta_salt
-        )
-        return obj
+            obj.residual_quantization = bool(meta.get("residual_quantization", obj.kbm25 is not None))
+            obj.n_records = int(meta["n_records"])
+            obj._conformal_calibrated = bool(obj.rabitq is not None and obj.n_records >= 10)
+            obj.tombstones = set(int(x) for x in tensors["tombstones"].tolist()) if "tombstones" in tensors else set()
+            meta_salt = bytes(derived_sec["meta_salt"]) if derived_sec is not None else None
+            obj.metadata = ColumnarMetadataStore.from_tensors(
+                tensors, meta.get("metadata_cols", []), n_records=obj.n_records, str_salt=meta_salt
+            )
+            if wal_res.ops:
+                _replay_wal_ops_zstd(obj, wal_res.ops)
+            return obj
+        finally:
+            zero_bytearray(env.get("scrypt_key"))

@@ -147,16 +147,23 @@
 #define SR_MSVC_VZEROUPPER() ((void)0)
 #endif
 
-/* Safe memcpy-based SIMD loads (zero alignment/strict-aliasing UB, zero -Wcast-align) */
+/* Safe unaligned SIMD loads (zero alignment/strict-aliasing UB, zero -Wcast-align,
+ * and zero &vec stack spills that trigger GCC AVX-512/AVX2 aligned vmovdqa faults under ASan) */
 #define SR_LOADU_SI128(dst, ptr) do { memcpy(&(dst), (ptr), 16); } while (0)
+#if SR_ARCH_X86
+#define SR_LOADU_SI256(dst, ptr) do { float _sr_t[8]; memcpy(_sr_t, (ptr), 32); (dst) = _mm256_castps_si256(_mm256_loadu_ps(_sr_t)); } while (0)
+#define SR_LOADU_PS256(dst, ptr) do { float _sr_t[8]; memcpy(_sr_t, (ptr), 32); (dst) = _mm256_loadu_ps(_sr_t); } while (0)
+#else
 #define SR_LOADU_SI256(dst, ptr) do { memcpy(&(dst), (ptr), 32); } while (0)
+#define SR_LOADU_PS256(dst, ptr) do { memcpy(&(dst), (ptr), 32); } while (0)
+#endif
 #if SR_ARCH_X86 && SR_HAVE_AVX512
 #define SR_LOADU_SI512(dst, ptr) do { (dst) = _mm512_loadu_si512((const void *)(ptr)); } while (0)
+#define SR_LOADU_PS512(dst, ptr) do { (dst) = _mm512_loadu_ps((const void *)(ptr)); } while (0)
 #else
 #define SR_LOADU_SI512(dst, ptr) do { memcpy(&(dst), (ptr), 64); } while (0)
-#endif
-#define SR_LOADU_PS256(dst, ptr) do { memcpy(&(dst), (ptr), 32); } while (0)
 #define SR_LOADU_PS512(dst, ptr) do { memcpy(&(dst), (ptr), 64); } while (0)
+#endif
 
 enum {
     SR_ISA_SCALAR = 0,
@@ -5310,6 +5317,9 @@ static PyObject *py_simd_backend(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     }
 }
 
+#include "_fast_cpu_lexical.h"
+#include "_fast_cpu_build.h"
+
 static PyMethodDef fast_cpu_methods[] = {
     {"hamming_scan_topk", py_hamming_scan_topk, METH_VARARGS,
      "Multi-threaded SIMD Hamming scan with inline max-heap top-k."},
@@ -5341,6 +5351,24 @@ static PyMethodDef fast_cpu_methods[] = {
      "Exact O(1)-block-skip KeyedBM25 candidate scorer."},
     {"dual_plane_search_cpu", py_dual_plane_search_cpu, METH_VARARGS,
      "Fused single-wakeup multi-threaded C99 dual-plane FastScan + ExRaBitQ + KeyedBM25 engine."},
+    {"kbm25_build_batch", py_kbm25_build_batch, METH_VARARGS,
+     "Multi-threaded C99 KeyedBM25 tokenizer, BLAKE2b-64 hasher, radix sorter, and 128-doc BMW encoder."},
+    {"kbm25_tokenize_batch", py_kbm25_tokenize_batch, METH_VARARGS,
+     "Multi-threaded C99 KeyedBM25 incremental batch tokenizer and BLAKE2b-64 hasher."},
+    {"kbm25_compact_merge", py_kbm25_compact_merge, METH_VARARGS,
+     "Multi-threaded C99 streaming 2-way BMW posting compaction merge."},
+    {"lexbloom_encode_batch", py_lexbloom_encode_batch, METH_VARARGS,
+     "Multi-threaded C99 LexBloom tokenizer and keyed BLAKE2b-128 bit-filter encoder."},
+    {"normalize_rows_f32", py_normalize_rows_f32, METH_VARARGS,
+     "Multi-threaded SIMD float32 row L2 normalization, finite check, and optional float64 sum."},
+    {"exrabitq_residual_quantize_batch", py_exrabitq_residual_quantize_batch, METH_VARARGS,
+     "Multi-threaded fused residual subtraction, sign packing, and 4-way SIMD ExRaBitQ quantizer."},
+    {"argmax_rows_f32", py_argmax_rows_f32, METH_VARARGS,
+     "Multi-threaded SIMD float32 row argmax with optional inline dead-cluster mask."},
+    {"kmeans_argmax_scatter", py_kmeans_argmax_scatter, METH_VARARGS,
+     "Multi-threaded SIMD argmax, O(N) counting sort, and deterministic cluster scatter-add."},
+    {"fastscan_build_ivf_csr", py_fastscan_build_ivf_csr, METH_VARARGS,
+     "O(N) stable counting sort and balanced multi-threaded 32-vector FastScan IVF CSR packer."},
     {"get_num_threads", py_get_num_threads, METH_NOARGS,
      "Return current target worker thread count for native C SIMD kernels."},
     {"set_num_threads", py_set_num_threads, METH_VARARGS,

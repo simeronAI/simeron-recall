@@ -67,5 +67,7 @@ jobs:
               assert any(n.endswith('setup.py') for n in names)
               assert any(n.endswith('_fast_cpu.c') for n in names)
               assert any(n.endswith('_fast_cpu_kernels.h') for n in names)
+              assert any(n.endswith('_fast_cpu_lexical.h') for n in names)
+              assert any(n.endswith('_fast_cpu_build.h') for n in names)
           print('PACKAGE_OK:', whl.name, whl.stat().st_size, sdist.name, sdist.stat().st_size)
           "

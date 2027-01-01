@@ -1,11 +1,11 @@
 {
-  "provenance_sha256": "e041ded40089dd3033526342aa5ba05c2ac7b290a197ea4904a46d81ea99f35e",
-  "source": "generate_minimal_black_charts.py (OVHcloud AMD EPYC AVX-512 verified v1.0.0 JSONs, 240 DPI)",
+  "provenance_sha256": "3170e0aa9605713eb8ce80d1856d81a56255f5571b7243292605a71522f2e64c",
+  "source": "generate_minimal_black_charts_v11.py (OVHcloud AMD EPYC AVX-512 verified v1.1.0 JSONs, 240 DPI, ROUND_HALF_UP)",
   "dpi": 240,
   "files": {
-    "chart_speed.png": "e6de8c206edf0f3d8ef3546e1a21ac4fae773dd85562bc78762d02cb7fe107d0",
-    "chart_storage.png": "936fcb903687369499585a3cdfdb1a4d31526bf0227a2d18e4d13bf265034d2d",
-    "chart_accuracy.png": "32778fc1ce293a032808115178543776ffbc129b9fbbd67e53a4c0ef21e6521c",
-    "chart_niah.png": "7791d2b1a44b9df7ef053407b889418d3a0ed33d7bdeb1c5dfdab175ddca8669"
+    "chart_speed.png": "f5a4c211283f6b9d21549031d661ba4749780d704b5acbfb555c7828624105a0",
+    "chart_storage.png": "962f5657a42e459e93f96db574282a0f6a028c68a811e7c0bea546e574bd24b2",
+    "chart_accuracy.png": "a9e9795d13ab5fe8767896fa3f3fb0e8793f70699de625cdbb9982326c253c4e",
+    "chart_niah.png": "d40b6c22cbd5bfa58e5940809ae7f97727682a17ce80b73a0c60dbeefce28ea5"
   }
 }

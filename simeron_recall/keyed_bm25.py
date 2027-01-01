@@ -32,7 +32,7 @@ from typing import Any
 import numpy as np
 
 from . import _simd_cpu
-from .lexbloom import select_dual_plane_indices
+from .lexbloom import _resolve_batch_luts, select_dual_plane_indices
 from .serialization import SRMSecurityError
 
 try:
@@ -579,6 +579,14 @@ def _bm25_idf(df: int, n_live: int) -> float:
     return math.log(1.0 + (float(n_live) - float(df_c) + 0.5) / (float(df_c) + 0.5))
 
 
+def _as_u_arr(obj: Any, dtype: Any) -> np.ndarray:
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return np.frombuffer(obj, dtype=dtype).copy()
+    if isinstance(obj, np.ndarray) and obj.dtype == dtype and obj.flags.c_contiguous and obj.flags.writeable:
+        return obj
+    return np.ascontiguousarray(obj, dtype=dtype).copy()
+
+
 def _bm25_tf_norm(tf: int, dl: int, avgdl: float, k1: float = BM25_K1, b: float = BM25_B) -> float:
     denom = float(tf) + k1 * (1.0 - b + b * (float(dl) / max(1.0, avgdl)))
     if denom <= 0.0:
@@ -1091,55 +1099,119 @@ class KeyedBM25:
             }
 
         n_new = len(texts)
-        # Local ephemeral cache: speeds up batch hashing while retaining ZERO plaintext strings on `self`
-        local_cache: dict[tuple[str, bool], int] = {}
+        has_native = bool(getattr(_simd_cpu, "HAS_NATIVE_SIMD", False))
 
         if self.n_entries == 0:
-            dl_arr = np.empty(n_new, dtype=np.uint16)
-            postings_map: dict[int, list[tuple[int, int]]] = {}
-            total_dl = 0
-            for rid, txt in enumerate(texts):
-                h_tfs, doc_len = self._hash_doc_tokens(txt, local_cache)
-                dl_arr[rid] = np.uint16(doc_len)
-                total_dl += doc_len
-                for h, tf in h_tfs.items():
-                    plist = postings_map.get(h)
-                    if plist is None:
-                        postings_map[h] = [(rid, tf)]
-                    else:
-                        plist.append((rid, tf))
+            c_build_fn = getattr(_simd_cpu, "kbm25_build_batch", None) if has_native else None
+            if c_build_fn is not None:
+                fold_u16, flags_u8 = _resolve_batch_luts(texts)
+                th_raw, to_raw, df_raw, po_raw, dl_raw, total_dl_raw = c_build_fn(
+                    texts,
+                    self.key_salt,
+                    float(self.k1),
+                    float(self.b),
+                    int(self.max_doc_tokens),
+                    fold_u16,
+                    flags_u8,
+                    self._hash_doc_tokens,
+                )
+                self.term_hashes = _as_u_arr(th_raw, np.uint64)
+                self.term_offsets = _as_u_arr(to_raw, np.uint64)
+                self.term_df = _as_u_arr(df_raw, np.uint32)
+                self.postings = _as_u_arr(po_raw, np.uint8)
+                self._postings_mv = memoryview(self.postings).cast("B")
+                self.dl_u16 = _as_u_arr(dl_raw, np.uint16)
+                self.n_entries = n_new
+                self._erased_mask = np.zeros(n_new, dtype=bool)
+                self._superseded_mask = np.zeros(n_new, dtype=bool)
+                self._n_erased = 0
+                self._n_erased_persisted = 0
+                self._n_superseded = 0
+                self._total_dl = int(total_dl_raw)
+                self._delta_postings.clear()
+                self._doc_terms_delta.clear()
+                self._compacted_n = n_new
+                self._compacted_avgdl = self.avgdl
+            else:
+                # Local ephemeral cache: speeds up batch hashing while retaining ZERO plaintext strings on `self`
+                local_cache: dict[tuple[str, bool], int] = {}
+                dl_arr = np.empty(n_new, dtype=np.uint16)
+                postings_map: dict[int, list[tuple[int, int]]] = {}
+                total_dl = 0
+                for rid, txt in enumerate(texts):
+                    h_tfs, doc_len = self._hash_doc_tokens(txt, local_cache)
+                    dl_arr[rid] = np.uint16(doc_len)
+                    total_dl += doc_len
+                    for h, tf in h_tfs.items():
+                        plist = postings_map.get(h)
+                        if plist is None:
+                            postings_map[h] = [(rid, tf)]
+                        else:
+                            plist.append((rid, tf))
 
-            self.dl_u16 = dl_arr
-            self.n_entries = n_new
-            self._erased_mask = np.zeros(n_new, dtype=bool)
-            self._superseded_mask = np.zeros(n_new, dtype=bool)
-            self._n_erased = 0
-            self._n_erased_persisted = 0
-            self._n_superseded = 0
-            self._total_dl = total_dl
-            self._delta_postings.clear()
-            self._doc_terms_delta.clear()
-            self._build_compacted_from_map(postings_map, self.avgdl)
+                self.dl_u16 = dl_arr
+                self.n_entries = n_new
+                self._erased_mask = np.zeros(n_new, dtype=bool)
+                self._superseded_mask = np.zeros(n_new, dtype=bool)
+                self._n_erased = 0
+                self._n_erased_persisted = 0
+                self._n_superseded = 0
+                self._total_dl = total_dl
+                self._delta_postings.clear()
+                self._doc_terms_delta.clear()
+                self._build_compacted_from_map(postings_map, self.avgdl)
         else:
             old_n = self.n_entries
             new_n = old_n + n_new
-            dl_new = np.empty(n_new, dtype=np.uint16)
-            added_dl = 0
-            for i, txt in enumerate(texts):
-                rid = old_n + i
-                h_tfs, doc_len = self._hash_doc_tokens(txt, local_cache)
-                dl_new[i] = np.uint16(doc_len)
-                added_dl += doc_len
-                if h_tfs:
-                    terms_for_doc: list[int] = []
-                    for h, tf in h_tfs.items():
-                        d_map = self._delta_postings.get(h)
-                        if d_map is None:
-                            self._delta_postings[h] = {rid: tf}
-                        else:
-                            d_map[rid] = tf
-                        terms_for_doc.append(h)
-                    self._doc_terms_delta[rid] = terms_for_doc
+            c_tok_fn = getattr(_simd_cpu, "kbm25_tokenize_batch", None) if has_native else None
+            if c_tok_fn is not None:
+                fold_u16, flags_u8 = _resolve_batch_luts(texts)
+                ph_raw, pd_raw, pt_raw, dl_raw, added_dl_raw = c_tok_fn(
+                    texts,
+                    self.key_salt,
+                    int(self.max_doc_tokens),
+                    int(old_n),
+                    fold_u16,
+                    flags_u8,
+                    self._hash_doc_tokens,
+                )
+                post_hashes = _as_u_arr(ph_raw, np.uint64)
+                post_doc_ids = _as_u_arr(pd_raw, np.uint32)
+                post_tfs = _as_u_arr(pt_raw, np.uint8)
+                dl_new = _as_u_arr(dl_raw, np.uint16)
+                added_dl = int(added_dl_raw)
+                dp = self._delta_postings
+                dtd = self._doc_terms_delta
+                for h, rid, tf in zip(post_hashes.tolist(), post_doc_ids.tolist(), post_tfs.tolist()):
+                    d_map = dp.get(h)
+                    if d_map is None:
+                        dp[h] = {rid: tf}
+                    else:
+                        d_map[rid] = tf
+                    tlist = dtd.get(rid)
+                    if tlist is None:
+                        dtd[rid] = [h]
+                    else:
+                        tlist.append(h)
+            else:
+                local_cache = {}
+                dl_new = np.empty(n_new, dtype=np.uint16)
+                added_dl = 0
+                for i, txt in enumerate(texts):
+                    rid = old_n + i
+                    h_tfs, doc_len = self._hash_doc_tokens(txt, local_cache)
+                    dl_new[i] = np.uint16(doc_len)
+                    added_dl += doc_len
+                    if h_tfs:
+                        terms_for_doc: list[int] = []
+                        for h, tf in h_tfs.items():
+                            d_map = self._delta_postings.get(h)
+                            if d_map is None:
+                                self._delta_postings[h] = {rid: tf}
+                            else:
+                                d_map[rid] = tf
+                            terms_for_doc.append(h)
+                        self._doc_terms_delta[rid] = terms_for_doc
 
             self.dl_u16 = np.ascontiguousarray(np.concatenate([self.dl_u16, dl_new]), dtype=np.uint16)
             self._erased_mask = np.concatenate([self._erased_mask, np.zeros(n_new, dtype=bool)])
@@ -1261,9 +1333,90 @@ class KeyedBM25:
         ):
             return
 
-        merged_map: dict[int, list[tuple[int, int]]] = {}
         erased = self._erased_mask
         has_erased = self._n_erased > 0
+        c_cmp_fn = (
+            getattr(_simd_cpu, "kbm25_compact_merge", None)
+            if getattr(_simd_cpu, "HAS_NATIVE_SIMD", False)
+            else None
+        )
+        if c_cmp_fn is not None:
+            if self.n_entries > 0:
+                if has_erased:
+                    self._total_dl = int(self.dl_u16[~erased].astype(np.int64).sum())
+                else:
+                    self._total_dl = int(self.dl_u16.astype(np.int64).sum())
+            else:
+                self._total_dl = 0
+            avgdl_use = self.avgdl
+
+            if self._delta_postings:
+                n_del = sum(len(m) for m in self._delta_postings.values())
+                if n_del > 0:
+                    dh = np.empty(n_del, dtype=np.uint64)
+                    dd = np.empty(n_del, dtype=np.uint32)
+                    dt = np.empty(n_del, dtype=np.uint8)
+                    pos = 0
+                    for h, d_map in self._delta_postings.items():
+                        m_len = len(d_map)
+                        if m_len == 0:
+                            continue
+                        dh[pos : pos + m_len] = h
+                        dd[pos : pos + m_len] = list(d_map.keys())
+                        dt[pos : pos + m_len] = list(d_map.values())
+                        pos += m_len
+                    if pos < n_del:
+                        dh, dd, dt = dh[:pos], dd[:pos], dt[:pos]
+                else:
+                    dh = dd = dt = None
+            else:
+                dh = dd = dt = None
+
+            sup_u8 = (
+                np.ascontiguousarray(self._superseded_mask, dtype=np.uint8)
+                if self._n_superseded > 0
+                else None
+            )
+            erased_u8 = (
+                np.ascontiguousarray(erased, dtype=np.uint8)
+                if has_erased
+                else None
+            )
+            try:
+                new_th, new_to, new_df, new_po = c_cmp_fn(
+                    self.term_hashes,
+                    self.term_offsets,
+                    self.term_df,
+                    self.postings,
+                    int(self.term_hashes.shape[0]),
+                    self.dl_u16,
+                    int(self.n_entries),
+                    float(self.k1),
+                    float(self.b),
+                    float(avgdl_use),
+                    sup_u8,
+                    erased_u8,
+                    dh,
+                    dd,
+                    dt,
+                )
+            except ValueError as exc:
+                raise SRMSecurityError(str(exc)) from exc
+
+            self.term_hashes = _as_u_arr(new_th, np.uint64)
+            self.term_offsets = _as_u_arr(new_to, np.uint64)
+            self.term_df = _as_u_arr(new_df, np.uint32)
+            self.postings = _as_u_arr(new_po, np.uint8)
+            self._postings_mv = memoryview(self.postings).cast("B")
+            self._delta_postings.clear()
+            self._doc_terms_delta.clear()
+            self._superseded_mask.fill(False)
+            self._n_superseded = 0
+            self._compacted_n = self.n_entries
+            self._compacted_avgdl = max(1.0, float(avgdl_use))
+            return
+
+        merged_map: dict[int, list[tuple[int, int]]] = {}
 
         # 1. Decode all live non-superseded compacted postings
         v_old = int(self.term_hashes.shape[0])

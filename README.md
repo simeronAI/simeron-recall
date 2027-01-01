@@ -15,14 +15,14 @@
   <a href="https://huggingface.co/spaces/SimeronAI/simeron-recall-demo">Demo</a> |
   <a href="https://arxiv.org/abs/2612.48768">Paper</a>
   <br>
-  <b>Version</b>: 1.0.0 | <b>License</b>: Apache-2.0 | <b>Python</b>: &gt;=3.10
+  <b>Version</b>: 1.1.0 | <b>License</b>: Apache-2.0 | <b>Python</b>: &gt;=3.10
 </p>
 
 **Simeron Recall stores an AI app's searchable memory in one encrypted file and recalls it with SOTA accuracy.**
 
 Instead of running a vector database server or keeping gigabytes of unencrypted folders on disk, you get one portable file per user or project that works with Ollama, `llama.cpp`, OpenAI, or local Hugging Face models. It searches by meaning and exact keywords together, filters by metadata, keeps the compressed text inside, and encrypts everything with AES-256.
 
-On BEIR Quora, the whole encrypted index is 10x to 45x smaller than Zvec, LanceDB, Qdrant Edge, and DuckDB, and full hybrid search with decryption runs under 2 ms on CPU, 6x to 778x faster than LanceDB Hybrid, DuckDB Hybrid, and `sqlite-vec`. Across four official BEIR benchmarks it beats Exact FP32 search and every tested embedded database, and at one million tokens it keeps 100% Rank #1 accuracy on exact IDs where vector-only engines drop to 0%.
+On BEIR Quora, the whole encrypted index is 8x to 46x smaller than Zvec, LanceDB, Qdrant Edge, and DuckDB, full hybrid search with decryption runs around 2 ms on CPU (6x to 736x faster than LanceDB Hybrid, DuckDB Hybrid, and `sqlite-vec`), and indexing builds faster than every tested embedded database across all four BEIR datasets. Across those four BEIR benchmarks it beats Exact FP32 search and every tested embedded database, and at one million tokens it keeps 100% Rank #1 accuracy on exact IDs where vector-only engines drop to 0%.
 
 ## Install
 
@@ -81,6 +81,11 @@ store.save("acme_memory.srm", passphrase=passphrase)
 loaded = RecallStore.load("acme_memory.srm", secret_key=vault_key, passphrase=passphrase)
 hits = loaded.search("What is the reporting threshold?", where={"tenant": "acme", "year": {">=": 2024}})
 print(hits[0].text)
+
+# Append new documents incrementally without rewriting the whole file (~0.7 ms encrypted WAL commit)
+with RecallStore.open("acme_memory.srm", secret_key=vault_key, passphrase=passphrase) as live:
+    live.add_documents(["Under Addendum-2025/02, the audit deadline moved to May 15."], metadata=[{"tenant": "acme", "year": 2025}])
+    live.commit()
 ```
 
 To answer questions with a local Ollama model, pull it once and call `ask()`:
@@ -130,25 +135,25 @@ All 2026 embedded-database benchmarks ran on an AMD EPYC AVX-512 CPU (`Qwen/Qwen
 
 ### CPU speed
 
-![Full Hybrid CPU Speed on BEIR Quora (523K Docs)](assets/chart_speed.png)
+![CPU Speed: Query, 4-BEIR Bulk Build, and Live Single-Doc Encrypted Insert](assets/chart_speed.png)
 
-Simeron runs vector search, exact keyword search, and AES-256 decryption in one pass on BEIR Quora. Vector-only engines like Zvec skip keyword search and leave readable text on disk.
+Simeron runs vector search, exact keyword search, and AES-256 decryption in one pass on BEIR Quora, and builds all four BEIR datasets (757K documents) in 11.3 to 12.0 seconds in multi-threaded C99. Appending a single document to the 268 MiB encrypted Quora file with `commit()` takes 0.68 ms (`fsync=True`, 0.72 ms with passphrase) and adds 0.8 KiB on disk, compared to 1.42 ms for unencrypted DuckDB `INSERT` and 4.97 ms for LanceDB `add()` at 20K rows.
 
-| Embedded Database | Search | Single File | Encrypted | 4-BEIR NDCG@10 | Quora 523K Speed | Quora Disk | 1M NIAH Exact-ID |
-|---|---|:---:|:---:|---:|---:|---:|---:|
-| **Simeron 4-bit (default)** | Hybrid | Yes | **Yes (0/20)** | **72.60** | 1.98 ms | 268 MiB | **100%** |
-| **Simeron 1-bit** | Hybrid | Yes | **Yes (0/20)** | 72.32 | 2.05 ms | **93 MiB** | **100%** |
-| Zvec INT8 | Vector-only | No (14 files) | No (20/20) | 72.05 | 0.68 ms | 2.66 GiB | 0% |
-| Zvec INT4 | Vector-only | No (14 files) | No (20/20) | 71.65 | **0.64 ms** | 2.39 GiB | 0% |
-| Zvec FP32 | Vector-only | No (13 files) | No (20/20) | 72.03 | 1.74 ms | 2.13 GiB | 0% |
-| Qdrant Edge | Vector-only | No | No (18/20) | 72.00 | 69.97 ms | 2.21 GiB | 0% |
-| DuckDB VSS + FTS | Hybrid | Yes | No (1/20) | 71.73 | 72.81 ms | 4.12 GiB | 0% |
-| LanceDB Dense | Vector-only | No | No | 71.61 | 5.16 ms | 2.62 GiB | 0% |
-| `sqlite-vec` f32 + FTS5 | Hybrid | Yes | No (20/20) | 70.81 | 1,540 ms | 2.07 GiB | 10% |
-| LanceDB Hybrid | Hybrid | No | No | 69.19 | 12.75 ms | 2.62 GiB | 0% |
-| `sqlite-vec` bit + FTS5 | Hybrid | Yes | No (20/20) | 68.01 | 92.77 ms | 137 MiB | 0% |
+| Embedded Database | Search | Single File | Encrypted | 4-BEIR NDCG@10 | Quora 523K Speed | 4-BEIR Build | Quora Disk | 1M NIAH Exact-ID |
+|---|---|:---:|:---:|---:|---:|---:|---:|---:|
+| **Simeron 4-bit (default)** | Hybrid | Yes | **Yes (0/20)** | **72.58** | 2.09 ms | 12.0 s | 268 MiB | **100%** |
+| **Simeron 1-bit** | Hybrid | Yes | **Yes (0/20)** | 71.74 | 2.27 ms | **11.3 s** | **93 MiB** | **100%** |
+| Zvec INT8 | Vector-only | No (14 files) | No (20/20) | 72.05 | 0.68 ms | 74.0 s | 2.66 GiB | 0% |
+| Zvec INT4 | Vector-only | No (14 files) | No (20/20) | 71.65 | **0.64 ms** | 74.3 s | 2.39 GiB | 0% |
+| Zvec FP32 | Vector-only | No (13 files) | No (20/20) | 72.04 | 1.74 ms | 77.9 s | 2.13 GiB | 0% |
+| Qdrant Edge | Vector-only | No | No (18/20) | 72.01 | 69.97 ms | 43.6 s | 2.21 GiB | 0% |
+| DuckDB VSS + FTS | Hybrid | Yes | No (1/20) | 71.73 | 72.82 ms | 65.4 s | 4.12 GiB | 0% |
+| LanceDB Dense | Vector-only | No | No | 71.61 | 5.16 ms | 38.2 s | 2.62 GiB | 0% |
+| `sqlite-vec` f32 + FTS5 | Hybrid | Yes | No (20/20) | 70.81 | 1,540 ms | 326 s | 2.07 GiB | 10% |
+| LanceDB Hybrid | Hybrid | No | No | 69.19 | 12.75 ms | 38.2 s | 2.62 GiB | 0% |
+| `sqlite-vec` bit + FTS5 | Hybrid | Yes | No (20/20) | 68.01 | 92.77 ms | 17.1 s | 137 MiB | 0% |
 
-The Encrypted column counts how many of 20 test strings appear as readable text on disk (`0/20` means zero leaks). Enabling whole-file AES-256-GCM encryption (`passphrase=...`) adds no query latency and under `0.01 MiB` on disk.
+The Encrypted column counts how many of 20 test strings appear as readable text on disk (`0/20` means zero leaks). Enabling whole-file AES-256-GCM encryption (`passphrase=...`) adds no query latency (1.97 ms on Quora 523K) and under `0.02 MiB` on disk.
 
 <details>
 <summary>Pure vector-only speed (BEIR Quora 523K, no keyword search or encryption)</summary>
@@ -158,8 +163,8 @@ The Encrypted column counts how many of 20 test strings appear as readable text 
 | Zvec INT4 | Vector-only | **1,570 QPS** | **0.64 ms** | 2.39 GiB | 20/20 |
 | Zvec INT8 | Vector-only | 1,466 QPS | 0.68 ms | 2.66 GiB | 20/20 |
 | Zvec FP32 | Vector-only | 574 QPS | 1.74 ms | 2.13 GiB | 20/20 |
-| **Simeron 4-bit** | Full hybrid + AES-256 | 505 QPS | 1.98 ms | 268 MiB | **0/20** |
-| **Simeron 1-bit** | Full hybrid + AES-256 | 489 QPS | 2.05 ms | **93 MiB** | **0/20** |
+| **Simeron 4-bit** | Full hybrid + AES-256 | 478 QPS | 2.09 ms | 268 MiB | **0/20** |
+| **Simeron 1-bit** | Full hybrid + AES-256 | 440 QPS | 2.27 ms | **93 MiB** | **0/20** |
 | DuckDB VSS | Vector-only | 198 QPS | 5.05 ms | 4.11 GiB | 1/20 |
 | LanceDB Dense | Vector-only | 194 QPS | 5.16 ms | 2.62 GiB | unencrypted |
 | Qdrant Edge | Vector-only | 14 QPS | 69.97 ms | 2.21 GiB | 18/20 |
@@ -172,15 +177,15 @@ The Encrypted column counts how many of 20 test strings appear as readable text 
 
 Measured on BEIR Quora and Cohere-1M. The vector-only libraries below do not store document text, keyword indexes, or encryption:
 
-| Vector Index Library (No Text / No Encryption) | Quora 523K Scan | Quora Disk (+Zstd Text) | Cohere-1M Index | Cohere-1M Speed | Cohere-1M R@10 |
-|---|---:|---:|---:|---:|---:|
-| Simeron 1-bit IVF (full encrypted hybrid) | 2.05 ms | **93 MiB** | **99 MiB** | 2.24 ms | 80.9% |
-| Simeron 4-bit IVF (full encrypted hybrid) | 1.98 ms | 268 MiB | 351 MiB | 3.08 ms | **96.5%** |
-| FAISS IVF-RaBitQ 4b (scan only) | 2.05 ms | 291 MiB | 398 MiB | 3.79 ms | 96.2% |
-| FAISS HNSW-RaBitQ 4b (scan only) | 0.33 ms | 421 MiB | 647 MiB | 0.50 ms | 92.6% |
-| FAISS HNSW FP32 (scan only) | 0.34 ms | 2.14 GiB | 3.11 GiB | 0.47 ms | 95.7% |
-| USearch i8 (scan only) | 0.37 ms | 601 MiB | 874 MiB | 0.49 ms | 85.4% |
-| USearch b1 (scan only) | **0.16 ms** | 154 MiB | 233 MiB | **0.22 ms** | 55.7% |
+| Vector Index Library (No Text / No Encryption) | Quora 523K Scan | Quora Disk (+Zstd Text) | Cohere-1M Index | Cohere-1M Build+Save | Cohere-1M Speed | Cohere-1M R@10 |
+|---|---:|---:|---:|---:|---:|---:|
+| Simeron 1-bit IVF (Quora hybrid / C1M vector) | 2.27 ms | **93 MiB** | **99 MiB** | **5.5 s** | 2.08 ms | 80.7% |
+| Simeron 4-bit IVF (Quora hybrid / C1M vector) | 2.09 ms | 268 MiB | 351 MiB | 6.2 s | 3.06 ms | **96.3%** |
+| FAISS IVF-RaBitQ 4b (scan only) | 2.05 ms | 291 MiB | 398 MiB | 47.0 s | 3.79 ms | 96.2% |
+| FAISS HNSW-RaBitQ 4b (scan only) | 0.33 ms | 421 MiB | 647 MiB | 61.2 s | 0.50 ms | 92.6% |
+| FAISS HNSW FP32 (scan only) | 0.34 ms | 2.14 GiB | 3.11 GiB | 50.2 s | 0.47 ms | 95.7% |
+| USearch i8 (scan only) | 0.37 ms | 601 MiB | 874 MiB | 19.2 s | 0.49 ms | 85.4% |
+| USearch b1 (scan only) | **0.16 ms** | 154 MiB | 233 MiB | 16.5 s | **0.22 ms** | 55.7% |
 
 ### Accuracy
 
@@ -190,12 +195,12 @@ Measured with `Qwen/Qwen3-Embedding-0.6B` across SciFact, FiQA, TREC-COVID, and 
 
 | System | 4-BEIR Mean | SciFact (5.2K) | FiQA (57.6K) | TREC-COVID (171.3K) | BEIR Quora (523K) |
 |---|---:|---:|---:|---:|---:|
-| **Simeron 4-bit (default)** | **72.60** | 71.79 | 46.48 | 88.30 | **83.82** |
-| **Simeron 1-bit** | 72.32 | 71.29 | 45.06 | **89.90** | 83.02 |
+| **Simeron 4-bit (default)** | **72.58** | 71.91 | 46.26 | **88.37** | **83.78** |
 | FAISS HNSW-RaBitQ 4b | 72.16 | 70.42 | 46.70 | 88.16 | 83.36 |
 | Zvec INT8 | 72.05 | 70.03 | 46.75 | 88.09 | 83.33 |
 | Exact FP32 Oracle | 72.01 | 69.90 | **46.76** | 87.96 | 83.43 |
-| Qdrant Edge | 72.00 | 69.90 | **46.76** | 87.96 | 83.40 |
+| Qdrant Edge | 72.01 | 69.90 | **46.76** | 87.96 | 83.40 |
+| **Simeron 1-bit** | 71.74 | 70.96 | 45.36 | 86.92 | 83.72 |
 | DuckDB VSS + FTS | 71.73 | 73.32 | 43.19 | 87.70 | 82.72 |
 | `sqlite-vec` f32 + FTS5 | 70.81 | 71.81 | 43.19 | 86.31 | 81.93 |
 | LanceDB Hybrid | 69.19 | **73.33** | 41.05 | 79.74 | 82.64 |
@@ -213,22 +218,36 @@ Each one-million-token test hides 10 exact IDs and 10 semantic facts inside the 
 
 | Dataset | Simeron 1-bit (1T) | Simeron 1-bit (8T) | Simeron 4-bit (1T) | Simeron 4-bit (8T) |
 |---|---:|---:|---:|---:|
-| SciFact (5.2K) | 2.97 ms | **2.88 ms** | **1.66 ms** | 1.95 ms |
-| FiQA (57.6K) | 3.82 ms | **2.35 ms** | 2.46 ms | **2.11 ms** |
-| TREC-COVID (171.3K) | 5.78 ms | **5.74 ms** | **4.53 ms** | 4.83 ms |
-| BEIR Quora (523K) | 3.84 ms | **2.05 ms** | 2.64 ms | **1.98 ms** |
-| Cohere-1M IVF (`np=82` / `np=160`) | 2.34 ms | **1.78 ms** | 4.99 ms | **3.08 ms** |
-| Cohere-1M Linear (exact scan) | 9.10 ms | **3.85 ms** | 11.58 ms | **5.24 ms** |
+| SciFact (5.2K) | 2.96 ms | **2.11 ms** | 1.65 ms | **1.58 ms** |
+| FiQA (57.6K) | 3.86 ms | **2.78 ms** | 2.49 ms | **2.42 ms** |
+| TREC-COVID (171.3K) | **5.70 ms** | 5.73 ms | 4.35 ms | **4.34 ms** |
+| BEIR Quora (523K) | 3.82 ms | **2.27 ms** | 2.63 ms | **2.09 ms** |
+| Cohere-1M IVF (`np=82` / `np=160`) | 2.26 ms | **1.80 ms** | 4.89 ms | **3.06 ms** |
+
+#### Index build time and incremental encrypted writes (AMD EPYC AVX-512)
+
+| Dataset | Simeron 1-bit | Simeron 4-bit | `sqlite-vec` bit+FTS | LanceDB Hybrid | Qdrant Edge | DuckDB Hybrid | Zvec INT8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SciFact (5.2K) | 0.51 s | 0.29 s | **0.25 s** | 0.94 s | 0.35 s | 2.51 s | 0.51 s |
+| FiQA (57.6K) | **1.01 s** | 1.03 s | 2.15 s | 5.34 s | 3.56 s | 8.83 s | 5.38 s |
+| TREC-COVID (171.3K) | **4.41 s** | 4.67 s | 9.30 s | 12.11 s | 10.93 s | 23.76 s | 20.63 s |
+| BEIR Quora (523K) | **5.38 s** | 5.98 s | 5.40 s | 19.77 s | 28.76 s | 30.35 s | 47.49 s |
+| **4-BEIR Total (757K)** | **11.30 s** | 11.97 s | 17.09 s | 38.16 s | 43.61 s | 65.45 s | 74.01 s |
+| Cohere-1M (1M vectors, vector-only)* | 5.45 s | 6.24 s | **4.72 s** (brute force) | 33.06 s | 39.84 s | 67.81 s | 74.82 s |
+
+*Cohere-1M rows measure vector-only index build + disk save (`sqlite-vec bit`, LanceDB ANN, DuckDB VSS, Simeron `ConformalRaBitQ`), with no text or FTS plane.
+
+Single-document encrypted append (`RecallStore.open()` + `commit()`) on the 268 MiB Quora 523K vault: **0.68 ms** (`fsync=True`, `0.58 ms` `fsync=False`, `0.75 KiB` appended, `0/20` leaks) and **0.72 ms** with full passphrase encryption (`fsync=True`, `0.78 KiB` appended, `0/20` leaks), compared to 611 to 682 ms for a full-file rewrite, 1.42 ms for DuckDB `INSERT` (20K rows, unencrypted), and 4.97 ms for LanceDB `add()` (20K rows, unencrypted).
 
 #### Encryption overhead on BEIR datasets (SciFact, FiQA, TREC-COVID)
 
 | Configuration | 3-BEIR Mean | Query Speed (SciFact / FiQA / TREC) | Disk (SciFact / FiQA / TREC) | Plaintext Leaks |
 |---|---:|---:|---:|:---:|
-| Simeron 4-bit (`secret_key`) | **68.86** | 1.95 / 2.11 / 4.83 ms | 6.52 / 50.31 / 171.31 MiB | **0/20** |
-| Simeron 4-bit (`secret_key` + `passphrase`, full file) | 68.79 | 1.79 / 2.11 / 4.44 ms | 6.52 / 50.31 / 171.32 MiB | **0/20** |
-| Simeron 4-bit (Bloom keyword mode, `lexical_mode="bloom"`) | 68.69 | 2.00 / 2.13 / **2.17 ms** | 5.69 / 49.80 / 166.25 MiB | **0/20** |
+| Simeron 4-bit (`secret_key`) | **68.85** | 1.58 / 2.42 / 4.34 ms | 6.52 / 50.30 / 171.32 MiB | **0/20** |
+| Simeron 4-bit (`secret_key` + `passphrase`, full file) | **68.85** | 1.76 / 2.19 / 4.36 ms | 6.52 / 50.32 / 171.33 MiB | **0/20** |
+| Simeron 4-bit (Bloom keyword mode, `lexical_mode="bloom"`) | 68.54 | 1.93 / 1.91 / **2.04 ms** | 5.69 / 49.81 / 166.27 MiB | **0/20** |
 
-#### LoCoMo agent memory (10 conversations, 1,535 standard QAs)
+#### LoCoMo agent memory (10 conversations, 1,535 standard QAs; v1.0.0 std cats 1 to 4, v1.1.0 all-cats 46.96 at 1.49 ms)
 
 | System | NDCG@10 | Recall@5 | Recall@10 | Speed | Total Disk (10 Convs) | Encrypted |
 |---|---:|---:|---:|---:|---:|:---:|
@@ -300,10 +319,10 @@ Check active protections at runtime with `store.security_report()`. See [SECURIT
 
 ## Limitations
 
-- **Single-writer files:** `update()` and `delete()` run in memory, and `save()` writes a fresh file. Simeron Recall fits local apps, per-user memory files, and read-heavy stores rather than multi-writer database clusters.
+- **Single-writer files:** `RecallStore.open()` supports single-writer incremental encrypted WAL appends (`commit()`, ~0.7 ms per doc with automatic compaction) and `save()` writes a compacted snapshot. Simeron Recall fits local apps, per-user memory files, and single-writer workloads rather than multi-writer database clusters.
 - **Vector-only engines:** Pure vector libraries (`FAISS HNSW`, `USearch`) and unencrypted vector-only databases (`Zvec INT4`/`INT8`) scan faster in RAM because they skip keyword search and encryption, using 1.6x to 29x more disk space.
-- **Small multi-turn chat history:** On LoCoMo (10 small conversations), LanceDB Hybrid scores 53.70 NDCG@10 vs. 49.65 for Simeron 4-bit (at 6.8x larger disk and 7.5x slower queries).
-- **1-bit storage trade-off:** Use default 4-bit unless disk space is tight. Switching to 1-bit shrinks files by 2.9x to 3.6x and still beats Exact FP32 across 4 BEIR datasets (72.32 vs. 72.01), though it drops 1.42 NDCG on FiQA and trails 4-bit on pure vector Cohere-1M (80.9% vs. 96.5% R@10).
+- **Small multi-turn chat history:** On LoCoMo (10 small conversations, standard cats 1 to 4), LanceDB Hybrid scores 53.70 NDCG@10 vs. 49.65 for Simeron 4-bit (at 6.8x larger disk and 5.9x to 7.5x slower queries).
+- **1-bit storage trade-off:** Use default 4-bit unless disk space is tight. Switching to 1-bit shrinks files by 2.9x to 3.6x and beats DuckDB Hybrid, LanceDB, and `sqlite-vec` across 4 BEIR datasets (71.74 mean NDCG@10), though it trails 4-bit on FiQA, TREC-COVID, and pure vector Cohere-1M (80.7% vs. 96.3% R@10).
 - **Built-in reranking:** Self-reranking requires a local PyTorch Hugging Face model via `RecallMemory` (not Ollama or OpenAI via `RecallStore`). On counter-argument tasks like ArguAna, use `FastReranker` instead of listwise self-reranking.
 
 ## Contributing & License

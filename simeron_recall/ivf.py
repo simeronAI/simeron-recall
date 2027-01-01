@@ -80,8 +80,13 @@ def _derive_kmeans_rng(seed: int) -> np.random.Generator:
 
 def _normalize_rows_f32(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return L2-normalized float32 rows and boolean mask of rows with near-zero or non-finite norm."""
-    finite_row = np.isfinite(x).all(axis=-1)
-    x_clean = np.where(finite_row[:, None], x, np.float32(0.0)) if not bool(finite_row.all()) else x
+    x_c = np.ascontiguousarray(x, dtype=np.float32)
+    norm_fn = getattr(_simd_cpu, "normalize_rows_f32", None)
+    if norm_fn is not None and _simd_cpu.HAS_NATIVE_SIMD and x_c.ndim == 2:
+        out, is_z, _ = norm_fn(x_c, want_sum=0)
+        return out, np.asarray(is_z, dtype=bool)
+    finite_row = np.isfinite(x_c).all(axis=-1)
+    x_clean = np.where(finite_row[:, None], x_c, np.float32(0.0)) if not bool(finite_row.all()) else x_c
     norms = np.linalg.norm(x_clean, axis=-1, keepdims=True)
     is_zero = (~finite_row) | (~np.isfinite(norms[:, 0])) | (norms[:, 0] < 1e-6)
     safe_norms = np.where(is_zero[:, None], np.float32(1.0), norms)
@@ -214,8 +219,10 @@ def _kmeans_pp_seed_spherical(
     pool_f32: np.ndarray,
     nlist: int,
     rng: np.random.Generator,
+    *,
+    target_rounds: int = 32,
 ) -> np.ndarray:
-    """Deterministic spherical k-means++ seeding over unit vectors `pool_f32` (`[P, D]`)."""
+    """Deterministic batched 32-round spherical k-means++ seeding (`cumsum + searchsorted`) over unit vectors."""
     p_n, d = pool_f32.shape
     centroids = np.empty((nlist, d), dtype=np.float32)
 
@@ -236,25 +243,42 @@ def _kmeans_pp_seed_spherical(
 
     # Squared chordal distance on unit sphere: ||x - c||^2 = 2 * (1 - x·c)
     max_sim = pool_f32 @ centroids[0]
-    step = 1 if nlist <= 256 else max(1, nlist // 256)
+    rounds = max(1, int(target_rounds))
+    step = 1 if nlist <= rounds else max(1, (nlist + rounds - 1) // rounds)
 
     filled = 1
     while filled < nlist:
         take = min(step, nlist - filled)
-        weights = np.clip(1.0 - max_sim, 0.0, 2.0).astype(np.float64)
+        weights = np.clip(1.0 - max_sim, 0.0, 2.0)
         weights[chosen_mask] = 0.0
-        w_sum = float(weights.sum())
-        if w_sum > 1e-12 and np.isfinite(w_sum):
-            probs = weights / w_sum
-            if take == 1:
-                picks = np.array([int(rng.choice(p_n, p=probs))], dtype=np.int64)
-            else:
-                nz = int(np.count_nonzero(probs > 0.0))
-                if nz >= take:
-                    picks = rng.choice(p_n, size=take, replace=False, p=probs)
-                else:
-                    avail = np.flatnonzero(~chosen_mask)
-                    picks = rng.choice(avail, size=take, replace=False)
+        w_sum = float(weights.sum(dtype=np.float64))
+        if w_sum > 1e-12 and math.isfinite(w_sum):
+            cdf = np.cumsum(weights, dtype=np.float64)
+            cdf /= cdf[-1]
+            picks_l: list[int] = []
+            seen: set[int] = set()
+            for _ in range(3):
+                need = take - len(picks_l)
+                if need <= 0:
+                    break
+                cand = np.minimum(
+                    np.searchsorted(cdf, rng.random(need * 2), side="right"),
+                    p_n - 1,
+                )
+                for idx in cand.tolist():
+                    if not chosen_mask[idx] and idx not in seen:
+                        seen.add(idx)
+                        picks_l.append(idx)
+                        if len(picks_l) == take:
+                            break
+            if len(picks_l) < take:
+                avail = np.flatnonzero(~chosen_mask)
+                rem_need = take - len(picks_l)
+                if seen:
+                    avail = avail[~np.isin(avail, np.fromiter(seen, dtype=np.int64))]
+                extra_picks = rng.choice(avail, size=rem_need, replace=False)
+                picks_l.extend(int(i) for i in extra_picks.tolist())
+            picks = np.asarray(picks_l[:take], dtype=np.int64)
         else:
             avail = np.flatnonzero(~chosen_mask)
             picks = rng.choice(avail, size=take, replace=False)
@@ -287,12 +311,17 @@ def fit_spherical_kmeans(
     seed: int = 777,
     device: str = "cpu",
     chunk_size: int = _DEFAULT_CHUNK_SIZE,
+    z_is_unit_clean: bool = False,
+    return_assignments: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fit Spherical K-Means in Haar-rotated unit `z`-space (or chunk-reconstructed from packed codes).
 
     Returns:
-      - `centroids_f16`: contiguous `float16[nlist, D]` unit centroids (empty clusters zeroed)
-      - `doc_clusters`: contiguous `uint16[N]` cluster IDs (`0..nlist-1`, `0xFFFF` for erased/zero rows)
+      - `centroids_f16`: contiguous `float16[nlist, D]` unit centroids. Empty clusters are zeroed
+        when `return_assignments=True` (after full-corpus assignment); callers passing
+        `return_assignments=False` must zero any empty clusters during their own assignment/CSR build.
+      - `doc_clusters`: contiguous `uint16[N]` cluster IDs (`0..nlist-1`, `0xFFFF` for erased/zero rows),
+        or empty `uint16[0]` when `return_assignments=False`.
     """
     n_docs, d = _infer_shape(d_key=d_key, z=z, packed_sign=packed_sign, packed_4bit=packed_4bit)
     if not _is_strict_int(nlist) or int(nlist) <= 0 or int(nlist) > _MAX_NLIST:
@@ -318,48 +347,63 @@ def fit_spherical_kmeans(
     if n_active == 0:
         return (
             np.zeros((k, d), dtype=np.float16),
-            np.full(n_docs, IVF_UNASSIGNED, dtype=np.uint16),
+            np.full(n_docs, IVF_UNASSIGNED, dtype=np.uint16) if return_assignments else np.empty(0, dtype=np.uint16),
         )
 
     rng = _derive_kmeans_rng(seed)
     use_cuda = torch.device(device).type == "cuda" and torch.cuda.is_available()
     dev = torch.device(device) if use_cuda else torch.device("cpu")
 
-    # Subsample up to min(N_active, max(65536, nlist * 256)) points for fast centroid training
+    z_clean_np: np.ndarray | None = None
+    if z is not None and z_is_unit_clean:
+        if isinstance(z, torch.Tensor):
+            z_clean_np = np.ascontiguousarray(z.detach().cpu().numpy(), dtype=np.float32)
+        else:
+            z_clean_np = np.ascontiguousarray(z, dtype=np.float32)
+
+    # Subsample up to min(N_active, max(65536, nlist * 256)) points with sorted IDs for L2/TLB-friendly gather
     train_cap = min(n_active, max(65536, k * 256))
     if train_cap < n_active:
         train_ids = np.sort(rng.choice(active_ids, size=train_cap, replace=False))
     else:
         train_ids = active_ids
 
-    # Deterministic k-means++ seeding over a bounded seed pool (chunk-reconstructed for low peak RAM)
+    # Deterministic 32-round k-means++ seeding over a bounded seed pool
     seed_pool_n = min(int(train_ids.shape[0]), max(4096, min(16384, k * 16)))
     if seed_pool_n < int(train_ids.shape[0]):
         seed_ids = np.sort(rng.choice(train_ids, size=seed_pool_n, replace=False))
     else:
         seed_ids = train_ids
 
-    seed_vecs, seed_zero = _reconstruct_unit_rows(
-        seed_ids,
-        d_key=d,
-        z=z,
-        packed_sign=packed_sign,
-        packed_4bit=packed_4bit,
-        packed_mag=packed_mag,
-    )
-    if seed_zero.any():
-        seed_vecs = seed_vecs[~seed_zero]
+    if z_clean_np is not None:
+        seed_vecs = np.ascontiguousarray(z_clean_np[seed_ids], dtype=np.float32)
+    else:
+        seed_vecs, seed_zero = _reconstruct_unit_rows(
+            seed_ids,
+            d_key=d,
+            z=z,
+            packed_sign=packed_sign,
+            packed_4bit=packed_4bit,
+            packed_mag=packed_mag,
+        )
+        if seed_zero.any():
+            seed_vecs = seed_vecs[~seed_zero]
     if seed_vecs.shape[0] == 0:
         return (
             np.zeros((k, d), dtype=np.float16),
-            np.full(n_docs, IVF_UNASSIGNED, dtype=np.uint16),
+            np.full(n_docs, IVF_UNASSIGNED, dtype=np.uint16) if return_assignments else np.empty(0, dtype=np.uint16),
         )
 
-    centroids_f32 = _kmeans_pp_seed_spherical(seed_vecs, k, rng)
+    centroids_f32 = _kmeans_pp_seed_spherical(seed_vecs, k, rng, target_rounds=32)
 
-    # Stream in chunks if training subsample exceeds 256 MiB (avoids RAM spikes on multi-batch builds)
-    materialize_train = (int(train_ids.shape[0]) * d * 4) <= (256 * 1024 * 1024)
-    if materialize_train:
+    # Reuse already-contiguous z_clean_np directly with zero copy when training on all active rows
+    if z_clean_np is not None and train_cap == n_active and em is None:
+        x_train: np.ndarray | None = z_clean_np
+        n_train = int(x_train.shape[0])
+    elif z_clean_np is not None and (int(train_ids.shape[0]) * d * 4) <= (1024 * 1024 * 1024):
+        x_train = np.ascontiguousarray(z_clean_np[train_ids], dtype=np.float32)
+        n_train = int(x_train.shape[0])
+    elif (int(train_ids.shape[0]) * d * 4) <= (256 * 1024 * 1024):
         train_chunks: list[np.ndarray] = []
         for s0 in range(0, int(train_ids.shape[0]), chunk_size):
             s1 = min(int(train_ids.shape[0]), s0 + chunk_size)
@@ -378,115 +422,142 @@ def fit_spherical_kmeans(
         if not train_chunks:
             return (
                 np.zeros((k, d), dtype=np.float16),
-                np.full(n_docs, IVF_UNASSIGNED, dtype=np.uint16),
+                np.full(n_docs, IVF_UNASSIGNED, dtype=np.uint16) if return_assignments else np.empty(0, dtype=np.uint16),
             )
-        x_train: np.ndarray | None = np.ascontiguousarray(np.concatenate(train_chunks, axis=0), dtype=np.float32)
+        x_train = np.ascontiguousarray(np.concatenate(train_chunks, axis=0), dtype=np.float32)
         n_train = int(x_train.shape[0])
     else:
         x_train = None
         n_train = int(train_ids.shape[0])
 
-    # Fast vectorized Spherical K-Means iterations (full subsample when <= 131072, mini-batch above)
+    # Fast vectorized Spherical K-Means iterations (unbiased IID mini-batching + preallocated scratch buffers)
     batch_per_iter = min(n_train, max(65536, min(131072, k * 64)))
     use_minibatch = batch_per_iter < n_train
     mb_counts = np.zeros(k, dtype=np.float64)
+    km_chunk = min(int(chunk_size), 4096)
+
+    km_scatter_fn = getattr(_simd_cpu, "kmeans_argmax_scatter", None)
+    argmax_fn = getattr(_simd_cpu, "argmax_rows_f32", None)
+    use_c_scatter = (not use_cuda) and (km_scatter_fn is not None)
+
+    sums_np = np.empty((k, d), dtype=np.float32)
+    counts_np = np.empty(k, dtype=np.int64)
+    sims_buf_t = None if use_cuda else torch.empty((km_chunk, k), dtype=torch.float32)
+    sims_buf_np = None if sims_buf_t is None else sims_buf_t.numpy()
+    need_x_buf = (use_minibatch and x_train is not None) or (x_train is None and z_clean_np is not None)
+    x_buf = np.empty((km_chunk, d), dtype=np.float32) if need_x_buf else None
 
     for _it in range(int(n_iter)):
+        if use_cuda:
+            c_t = torch.from_numpy(centroids_f32).to(dev)
+            sums_t = torch.zeros((k, d), dtype=torch.float32, device=dev)
+            counts_t = torch.zeros(k, dtype=torch.int64, device=dev)
+            c_tT = None
+        else:
+            sums_np.fill(0.0)
+            counts_np.fill(0)
+            sums_t = torch.from_numpy(sums_np)
+            counts_t = None
+            c_t = None
+            c_tT = torch.from_numpy(centroids_f32).T.contiguous()
+
+        worst_vecs: list[np.ndarray] = []
+        worst_sims: list[np.ndarray] = []
+
         if use_minibatch:
             iter_sel = rng.choice(n_train, size=batch_per_iter, replace=False)
             iter_sel.sort()
         else:
             iter_sel = None
 
-        if use_cuda:
-            c_t = torch.from_numpy(centroids_f32).to(dev)
-            sums_t = torch.zeros((k, d), dtype=torch.float32, device=dev)
-            counts_t = torch.zeros(k, dtype=torch.int64, device=dev)
-        else:
-            sums_t = torch.zeros((k, d), dtype=torch.float32)
-            counts_t = torch.zeros(k, dtype=torch.int64)
-
-        worst_vecs: list[np.ndarray] = []
-        worst_sims: list[np.ndarray] = []
-
         total_rows = batch_per_iter if use_minibatch else n_train
-        for b0 in range(0, total_rows, chunk_size):
-            b1 = min(total_rows, b0 + chunk_size)
+        for b0 in range(0, total_rows, km_chunk):
+            b1 = min(total_rows, b0 + km_chunk)
             if x_train is not None:
                 if iter_sel is not None:
-                    x_ch = np.ascontiguousarray(x_train[iter_sel[b0:b1]], dtype=np.float32)
+                    assert x_buf is not None
+                    x_ch = np.take(x_train, iter_sel[b0:b1], axis=0, out=x_buf[: b1 - b0])
                 else:
                     x_ch = x_train[b0:b1]
             else:
                 idx_ch = train_ids[iter_sel[b0:b1]] if iter_sel is not None else train_ids[b0:b1]
-                x_ch, ch_zero = _reconstruct_unit_rows(
-                    idx_ch,
-                    d_key=d,
-                    z=z,
-                    packed_sign=packed_sign,
-                    packed_4bit=packed_4bit,
-                    packed_mag=packed_mag,
-                )
-                if ch_zero.any():
-                    x_ch = np.ascontiguousarray(x_ch[~ch_zero], dtype=np.float32)
-            if x_ch.shape[0] == 0:
+                if z_clean_np is not None:
+                    assert x_buf is not None
+                    x_ch = np.take(z_clean_np, idx_ch, axis=0, out=x_buf[: idx_ch.shape[0]])
+                else:
+                    x_ch, ch_zero = _reconstruct_unit_rows(
+                        idx_ch,
+                        d_key=d,
+                        z=z,
+                        packed_sign=packed_sign,
+                        packed_4bit=packed_4bit,
+                        packed_mag=packed_mag,
+                    )
+                    if ch_zero.any():
+                        x_ch = np.ascontiguousarray(x_ch[~ch_zero], dtype=np.float32)
+            m = int(x_ch.shape[0])
+            if m == 0:
                 continue
 
-            if use_cuda:
+            if use_cuda and c_t is not None and counts_t is not None:
                 x_t = torch.from_numpy(x_ch).to(dev)
                 sims_t = x_t @ c_t.T
                 best_s_t, assign_t = sims_t.max(dim=1)
                 sums_t.index_add_(0, assign_t, x_t)
                 counts_t.index_add_(0, assign_t, torch.ones_like(assign_t, dtype=torch.int64))
-                keep_w = min(64, int(x_t.shape[0]))
+                keep_w = min(64, m)
                 w_vals, w_idx = torch.topk(best_s_t, k=keep_w, largest=False)
                 worst_sims.append(w_vals.cpu().numpy())
                 worst_vecs.append(x_t[w_idx].cpu().numpy())
             else:
-                sims_np = x_ch @ centroids_f32.T
-                assign_np = np.argmax(sims_np, axis=1).astype(np.int64)
-                best_s_np = sims_np[np.arange(x_ch.shape[0]), assign_np]
-                assign_t = torch.from_numpy(assign_np)
-                sums_t.index_add_(0, assign_t, torch.from_numpy(x_ch))
-                counts_t.index_add_(0, assign_t, torch.ones(assign_np.shape[0], dtype=torch.int64))
-                keep_w = min(64, int(x_ch.shape[0]))
-                if keep_w < int(x_ch.shape[0]):
-                    w_idx = np.argpartition(best_s_np, keep_w - 1)[:keep_w]
+                assert sims_buf_t is not None and sims_buf_np is not None and c_tT is not None
+                torch.mm(torch.from_numpy(x_ch), c_tT, out=sims_buf_t[:m])
+                sims_np = sims_buf_np[:m]
+                if use_c_scatter and km_scatter_fn is not None:
+                    _, best_s_np = km_scatter_fn(sims_np, x_ch, sums_np, counts_np)
                 else:
-                    w_idx = np.arange(x_ch.shape[0])
-                worst_sims.append(best_s_np[w_idx])
-                worst_vecs.append(x_ch[w_idx])
+                    assign_np = np.argmax(sims_np, axis=1).astype(np.int64)
+                    best_s_np = sims_np[np.arange(m), assign_np]
+                    sums_t.index_add_(0, torch.from_numpy(assign_np), torch.from_numpy(x_ch))
+                    counts_np += np.bincount(assign_np, minlength=k)
+                keep_w = min(64, m)
+                w_idx = np.argpartition(best_s_np, keep_w - 1)[:keep_w] if keep_w < m else np.arange(m)
+                worst_sims.append(best_s_np[w_idx].copy())
+                worst_vecs.append(x_ch[w_idx].copy())
 
-        sums_np = sums_t.cpu().numpy()
-        counts_np = counts_t.cpu().numpy()
-        non_empty = counts_np > 0
+        if use_cuda and counts_t is not None:
+            sums_cur = sums_t.cpu().numpy()
+            counts_cur = counts_t.cpu().numpy()
+        else:
+            sums_cur = sums_np
+            counts_cur = counts_np
+        non_empty = counts_cur > 0
 
         if use_minibatch:
             if non_empty.any():
                 ne_idx = np.flatnonzero(non_empty)
-                b_means = sums_np[ne_idx] / counts_np[ne_idx, None].astype(np.float32)
-                b_means_norm, deg_b = _normalize_rows_f32(b_means)
-                mb_counts[ne_idx] += counts_np[ne_idx]
-                eta = (counts_np[ne_idx] / np.maximum(mb_counts[ne_idx], 1.0)).astype(np.float32)[:, None]
+                b_means_norm, deg_b = _normalize_rows_f32(sums_cur[ne_idx])
+                mb_counts[ne_idx] += counts_cur[ne_idx]
+                eta = (counts_cur[ne_idx] / np.maximum(mb_counts[ne_idx], 1.0)).astype(np.float32)[:, None]
                 blended = (1.0 - eta) * centroids_f32[ne_idx] + eta * b_means_norm
                 new_c, deg = _normalize_rows_f32(blended)
                 good = (~deg) & (~deg_b)
                 if good.any():
                     centroids_f32[ne_idx[good]] = new_c[good]
                 if (~good).any():
-                    counts_np[ne_idx[~good]] = 0
+                    counts_cur[ne_idx[~good]] = 0
         else:
             if non_empty.any():
-                new_c, deg = _normalize_rows_f32(sums_np[non_empty])
+                new_c, deg = _normalize_rows_f32(sums_cur[non_empty])
                 ne_idx = np.flatnonzero(non_empty)
                 good = ~deg
                 if good.any():
                     centroids_f32[ne_idx[good]] = new_c[good]
                 if deg.any():
-                    counts_np[ne_idx[deg]] = 0
+                    counts_cur[ne_idx[deg]] = 0
 
         # Re-seed any empty cluster from the worst-covered active points so clusters stay well-utilized
-        empty_idx = np.flatnonzero(counts_np == 0)
+        empty_idx = np.flatnonzero(counts_cur == 0)
         if empty_idx.size > 0 and worst_vecs:
             all_ws = np.concatenate(worst_sims, axis=0)
             all_wv = np.concatenate(worst_vecs, axis=0)
@@ -497,32 +568,53 @@ def fit_spherical_kmeans(
                     pick = pick + rng.standard_normal(d).astype(np.float32) * 0.02
                 c_rep, _ = _normalize_rows_f32(pick[None, :])
                 centroids_f32[cid] = c_rep[0]
+            mb_counts[empty_idx] = 0.0
 
-    # Freeze persisted float16 centroids and assign ALL N docs in chunks against those exact float16 centroids
+    # Freeze persisted float16 centroids
     centroids_f16 = np.ascontiguousarray(centroids_f32.astype(np.float16), dtype=np.float16)
+    if not return_assignments:
+        return centroids_f16, np.empty(0, dtype=np.uint16)
+
+    # Assign ALL N docs in chunks against those exact float16 centroids
     centroids_assign = np.ascontiguousarray(centroids_f16.astype(np.float32), dtype=np.float32)
     doc_clusters = np.empty(n_docs, dtype=np.uint16)
 
     c_assign_t = torch.from_numpy(centroids_assign).to(dev) if use_cuda else None
-    for s0 in range(0, n_docs, chunk_size):
-        s1 = min(n_docs, s0 + chunk_size)
-        x_ch, ch_zero = _reconstruct_unit_rows(
-            slice(s0, s1),
-            d_key=d,
-            z=z,
-            packed_sign=packed_sign,
-            packed_4bit=packed_4bit,
-            packed_mag=packed_mag,
-        )
+    c_assign_tT = None if use_cuda else torch.from_numpy(centroids_assign).T.contiguous()
+    for s0 in range(0, n_docs, km_chunk):
+        s1 = min(n_docs, s0 + km_chunk)
+        m = s1 - s0
+        if z_clean_np is not None:
+            x_ch = z_clean_np[s0:s1]
+            ch_zero = None
+        else:
+            x_ch, ch_zero = _reconstruct_unit_rows(
+                slice(s0, s1),
+                d_key=d,
+                z=z,
+                packed_sign=packed_sign,
+                packed_4bit=packed_4bit,
+                packed_mag=packed_mag,
+            )
         if use_cuda and c_assign_t is not None:
             x_t = torch.from_numpy(x_ch).to(dev)
             assign_ch = (x_t @ c_assign_t.T).argmax(dim=1).cpu().numpy().astype(np.uint16)
         else:
-            assign_ch = np.argmax(x_ch @ centroids_assign.T, axis=1).astype(np.uint16)
-        if ch_zero.any():
+            assert sims_buf_t is not None and sims_buf_np is not None and c_assign_tT is not None
+            torch.mm(torch.from_numpy(x_ch), c_assign_tT, out=sims_buf_t[:m])
+            sims_np = sims_buf_np[:m]
+            if argmax_fn is not None:
+                assign_ch, _ = argmax_fn(sims_np, dead_mask=None)
+            else:
+                assign_ch = np.argmax(sims_np, axis=1).astype(np.uint16)
+        if ch_zero is not None and ch_zero.any():
+            assign_ch = assign_ch.copy()
             assign_ch[ch_zero] = IVF_UNASSIGNED
         if em is not None:
-            assign_ch[em[s0:s1]] = IVF_UNASSIGNED
+            em_s = em[s0:s1]
+            if em_s.any():
+                assign_ch = assign_ch.copy()
+                assign_ch[em_s] = IVF_UNASSIGNED
         doc_clusters[s0:s1] = assign_ch
 
     # Zero any cluster that ended up with 0 assigned active docs (zero residual centroid leak)
@@ -726,8 +818,15 @@ class IVFRaBitQIndex:
 
         out = np.empty(n_rows, dtype=np.uint16)
         has_dead = bool(self._dead_mask.any())
-        for s0 in range(0, n_rows, chunk_size):
-            s1 = min(n_rows, s0 + chunk_size)
+        dead_arg = self._dead_mask if has_dead else None
+        argmax_fn = getattr(_simd_cpu, "argmax_rows_f32", None)
+        eff_chunk = min(int(chunk_size), 4096)
+        c_tT = torch.from_numpy(self.centroids_f32).T.contiguous()
+        sims_buf_t = torch.empty((min(eff_chunk, n_rows), self.nlist), dtype=torch.float32)
+        sims_buf_np = sims_buf_t.numpy()
+        for s0 in range(0, n_rows, eff_chunk):
+            s1 = min(n_rows, s0 + eff_chunk)
+            m = s1 - s0
             x_ch, is_zero = _reconstruct_unit_rows(
                 slice(s0, s1),
                 d_key=self.d_key,
@@ -736,11 +835,16 @@ class IVFRaBitQIndex:
                 packed_4bit=p4_2d,
                 packed_mag=pm_2d,
             )
-            sims = x_ch @ self.centroids_f32.T
-            if has_dead:
-                sims[:, self._dead_mask] = -np.inf
-            best = np.argmax(sims, axis=1).astype(np.uint16)
+            torch.mm(torch.from_numpy(x_ch), c_tT, out=sims_buf_t[:m])
+            sims = sims_buf_np[:m]
+            if argmax_fn is not None:
+                best, _ = argmax_fn(sims, dead_mask=dead_arg)
+            else:
+                if has_dead:
+                    sims[:, self._dead_mask] = -np.inf
+                best = np.argmax(sims, axis=1).astype(np.uint16)
             if is_zero.any():
+                best = best.copy()
                 best[is_zero] = IVF_UNASSIGNED
             out[s0:s1] = best
         return out
@@ -851,76 +955,119 @@ class IVFRaBitQIndex:
                 assigned_active &= ~on_dead
 
         delta_active = active & (dc == IVF_UNASSIGNED)
-        assigned_ids = np.flatnonzero(assigned_active).astype(np.int32)
-        offsets = np.zeros(self.nlist + 1, dtype=np.int64)
-        self._doc_to_pos_buf[: self._n_docs] = -1
-        self.doc_to_pos = self._doc_to_pos_buf[: self._n_docs]
+        fs_csr_fn = getattr(_simd_cpu, "fastscan_build_ivf_csr", None)
+        use_fast_csr = (
+            fs_csr_fn is not None
+            and beta_f16 is not None
+            and f1b_f16 is not None
+            and (not keep_ivf_sign_plane)
+        )
 
-        if assigned_ids.size > 0:
-            if assigned_ids.size == self._n_docs:
-                assigned_c = dc
-                order = np.argsort(assigned_c, kind="stable")
-                doc_ids = np.ascontiguousarray(order, dtype=np.int32)
-            else:
-                assigned_c = dc[assigned_ids]
-                order = np.argsort(assigned_c, kind="stable")
-                doc_ids = np.ascontiguousarray(assigned_ids[order], dtype=np.int32)
-            counts = np.bincount(assigned_c, minlength=self.nlist).astype(np.int64)
-            np.cumsum(counts, out=offsets[1:])
-            ivf_sign_plane = np.ascontiguousarray(sp[doc_ids], dtype=np.uint8)
-            self.doc_to_pos[doc_ids] = np.arange(doc_ids.size, dtype=np.int32)
-        else:
-            counts = np.zeros(self.nlist, dtype=np.int64)
-            doc_ids = np.empty(0, dtype=np.int32)
-            ivf_sign_plane = np.empty((0, expected_bytes), dtype=np.uint8)
+        if use_fast_csr and fs_csr_fn is not None:
+            sp_c = np.ascontiguousarray(sp, dtype=np.uint8)
+            b16 = np.ascontiguousarray(beta_f16, dtype=np.float16).reshape(-1)
+            f16 = np.ascontiguousarray(f1b_f16, dtype=np.float16).reshape(-1)
+            dc_c = np.ascontiguousarray(dc, dtype=np.uint16)
+            offsets, blk_starts, doc_ids, ivf_beta, ivf_f1b, d2p, fs_all = fs_csr_fn(
+                sp_c, b16, f16, dc_c, self.nlist
+            )
+            counts = np.diff(offsets).astype(np.int64)
+            self._doc_to_pos_buf[: self._n_docs] = d2p
+            self.doc_to_pos = self._doc_to_pos_buf[: self._n_docs]
 
-        self.cluster_active_counts = counts
-        empty_c = counts == 0
-        if empty_c.any():
-            self.centroids_f16[empty_c] = np.float16(0.0)
-            self.centroids_f32[empty_c] = 0.0
-            self._dead_mask[empty_c] = True
-
-        if Q_T_np is not None:
-            self._Q_T_np = np.ascontiguousarray(Q_T_np, dtype=np.float32)
-        if self._Q_T_np is not None:
-            c_raw = np.ascontiguousarray(self.centroids_f32 @ self._Q_T_np, dtype=np.float32)
+            self.cluster_active_counts = counts
+            empty_c = counts == 0
             if empty_c.any():
-                c_raw[empty_c] = 0.0
-            self.centroids_raw_f32 = c_raw
+                self.centroids_f16[empty_c] = np.float16(0.0)
+                self.centroids_f32[empty_c] = 0.0
+                self._dead_mask[empty_c] = True
 
-        self.offsets = offsets
-        self.doc_ids = doc_ids
+            if Q_T_np is not None:
+                self._Q_T_np = np.ascontiguousarray(Q_T_np, dtype=np.float32)
+            if self._Q_T_np is not None:
+                c_raw = np.ascontiguousarray(self.centroids_f32 @ self._Q_T_np, dtype=np.float32)
+                if empty_c.any():
+                    c_raw[empty_c] = 0.0
+                self.centroids_raw_f32 = c_raw
 
-        if beta_f16 is not None and f1b_f16 is not None:
-            b16 = np.asarray(beta_f16, dtype=np.float16).reshape(-1)
-            f16 = np.asarray(f1b_f16, dtype=np.float16).reshape(-1)
-            self.ivf_beta_f16 = np.ascontiguousarray(b16[doc_ids], dtype=np.float16) if doc_ids.size > 0 else np.empty(0, dtype=np.float16)
-            self.ivf_f1b_f16 = np.ascontiguousarray(f16[doc_ids], dtype=np.float16) if doc_ids.size > 0 else np.empty(0, dtype=np.float16)
-            blk_counts = (counts + 31) // 32
-            blk_starts = np.zeros(self.nlist, dtype=np.int64)
-            if self.nlist > 1:
-                np.cumsum(blk_counts[:-1], out=blk_starts[1:])
-            total_blks = int(blk_counts.sum())
-            blk_stride = expected_bytes * 32
-            fs_all = np.empty(total_blks * blk_stride, dtype=np.uint8)
-            for c in range(self.nlist):
-                s0 = int(offsets[c])
-                s1 = int(offsets[c + 1])
-                if s0 >= s1:
-                    continue
-                packed_c = _simd_cpu.fastscan_pack_blocks(ivf_sign_plane[s0:s1])
-                b0 = int(blk_starts[c]) * blk_stride
-                fs_all[b0 : b0 + packed_c.size] = packed_c
+            self.offsets = offsets
+            self.doc_ids = doc_ids
+            self.ivf_beta_f16 = ivf_beta
+            self.ivf_f1b_f16 = ivf_f1b
             self.fastscan_blocks = fs_all
             self.cluster_blk_starts = blk_starts
-            self.ivf_sign_plane = ivf_sign_plane if keep_ivf_sign_plane else None
+            self.ivf_sign_plane = None
         else:
-            self.fastscan_blocks = None
-            self.cluster_blk_starts = None
-            self.ivf_beta_f16 = None
-            self.ivf_f1b_f16 = None
-            self.ivf_sign_plane = ivf_sign_plane
+            assigned_ids = np.flatnonzero(assigned_active).astype(np.int32)
+            offsets = np.zeros(self.nlist + 1, dtype=np.int64)
+            self._doc_to_pos_buf[: self._n_docs] = -1
+            self.doc_to_pos = self._doc_to_pos_buf[: self._n_docs]
+
+            if assigned_ids.size > 0:
+                if assigned_ids.size == self._n_docs:
+                    assigned_c = dc
+                    order = np.argsort(assigned_c, kind="stable")
+                    doc_ids = np.ascontiguousarray(order, dtype=np.int32)
+                else:
+                    assigned_c = dc[assigned_ids]
+                    order = np.argsort(assigned_c, kind="stable")
+                    doc_ids = np.ascontiguousarray(assigned_ids[order], dtype=np.int32)
+                counts = np.bincount(assigned_c, minlength=self.nlist).astype(np.int64)
+                np.cumsum(counts, out=offsets[1:])
+                ivf_sign_plane = np.ascontiguousarray(sp[doc_ids], dtype=np.uint8)
+                self.doc_to_pos[doc_ids] = np.arange(doc_ids.size, dtype=np.int32)
+            else:
+                counts = np.zeros(self.nlist, dtype=np.int64)
+                doc_ids = np.empty(0, dtype=np.int32)
+                ivf_sign_plane = np.empty((0, expected_bytes), dtype=np.uint8)
+
+            self.cluster_active_counts = counts
+            empty_c = counts == 0
+            if empty_c.any():
+                self.centroids_f16[empty_c] = np.float16(0.0)
+                self.centroids_f32[empty_c] = 0.0
+                self._dead_mask[empty_c] = True
+
+            if Q_T_np is not None:
+                self._Q_T_np = np.ascontiguousarray(Q_T_np, dtype=np.float32)
+            if self._Q_T_np is not None:
+                c_raw = np.ascontiguousarray(self.centroids_f32 @ self._Q_T_np, dtype=np.float32)
+                if empty_c.any():
+                    c_raw[empty_c] = 0.0
+                self.centroids_raw_f32 = c_raw
+
+            self.offsets = offsets
+            self.doc_ids = doc_ids
+
+            if beta_f16 is not None and f1b_f16 is not None:
+                b16 = np.asarray(beta_f16, dtype=np.float16).reshape(-1)
+                f16 = np.asarray(f1b_f16, dtype=np.float16).reshape(-1)
+                self.ivf_beta_f16 = np.ascontiguousarray(b16[doc_ids], dtype=np.float16) if doc_ids.size > 0 else np.empty(0, dtype=np.float16)
+                self.ivf_f1b_f16 = np.ascontiguousarray(f16[doc_ids], dtype=np.float16) if doc_ids.size > 0 else np.empty(0, dtype=np.float16)
+                blk_counts = (counts + 31) // 32
+                blk_starts = np.zeros(self.nlist, dtype=np.int64)
+                if self.nlist > 1:
+                    np.cumsum(blk_counts[:-1], out=blk_starts[1:])
+                total_blks = int(blk_counts.sum())
+                blk_stride = expected_bytes * 32
+                fs_all = np.empty(total_blks * blk_stride, dtype=np.uint8)
+                for c in range(self.nlist):
+                    s0 = int(offsets[c])
+                    s1 = int(offsets[c + 1])
+                    if s0 >= s1:
+                        continue
+                    packed_c = _simd_cpu.fastscan_pack_blocks(ivf_sign_plane[s0:s1])
+                    b0 = int(blk_starts[c]) * blk_stride
+                    fs_all[b0 : b0 + packed_c.size] = packed_c
+                self.fastscan_blocks = fs_all
+                self.cluster_blk_starts = blk_starts
+                self.ivf_sign_plane = ivf_sign_plane if keep_ivf_sign_plane else None
+            else:
+                self.fastscan_blocks = None
+                self.cluster_blk_starts = None
+                self.ivf_beta_f16 = None
+                self.ivf_f1b_f16 = None
+                self.ivf_sign_plane = ivf_sign_plane
 
         delta_arr = np.ascontiguousarray(np.flatnonzero(delta_active), dtype=np.int32)
         self.delta_ids = delta_arr.tolist()
@@ -936,18 +1083,17 @@ class IVFRaBitQIndex:
         local = pos - int(self.offsets[cid])
         if local < 0:
             return
-        blk_idx = int(self.cluster_blk_starts[cid]) + (local // 32)
-        lane = local % 32
-        n_groups = self.d_key // 4
+        blk_idx = int(self.cluster_blk_starts[cid]) + (local >> 5)
+        lane = local & 31
+        n_groups = self.d_key >> 2
         blk_off = blk_idx * n_groups * 16
+        end_off = blk_off + n_groups * 16
         if lane < 16:
-            # Clear low nibble of byte `lane` across all n_groups in this 32-vec block
-            idxs = blk_off + np.arange(n_groups, dtype=np.int64) * 16 + lane
-            self.fastscan_blocks[idxs] &= np.uint8(0xF0)
+            # Clear low nibble of byte `lane` across all n_groups in this 32-vec block (zero allocation)
+            self.fastscan_blocks[blk_off + lane : end_off : 16] &= np.uint8(0xF0)
         else:
-            # Clear high nibble of byte `lane - 16` across all n_groups in this 32-vec block
-            idxs = blk_off + np.arange(n_groups, dtype=np.int64) * 16 + (lane - 16)
-            self.fastscan_blocks[idxs] &= np.uint8(0x0F)
+            # Clear high nibble of byte `lane - 16` across all n_groups in this 32-vec block (zero allocation)
+            self.fastscan_blocks[blk_off + (lane - 16) : end_off : 16] &= np.uint8(0x0F)
 
     def _clear_csr_slot(self, idx: int) -> None:
         pos = int(self.doc_to_pos[idx])
@@ -1086,6 +1232,54 @@ class IVFRaBitQIndex:
                 self.doc_clusters[i] = np.uint16(new_c)
                 self.cluster_active_counts[new_c] += 1
 
+        self._add_delta_id(i)
+
+    def append_wal_rows(self, new_cids: list[int], erased_flags: list[bool]) -> None:
+        """Append pre-quantized WAL rows in O(len(new_cids)) amortized time without re-embedding."""
+        m = len(new_cids)
+        if m == 0:
+            return
+        if len(erased_flags) != m:
+            raise ValueError(f"erased_flags length ({len(erased_flags)}) != new_cids length ({m})")
+        old_n = self._n_docs
+        new_n = old_n + m
+        self._ensure_capacity(new_n)
+        self._doc_clusters_buf[old_n:new_n] = IVF_UNASSIGNED
+        self._doc_to_pos_buf[old_n:new_n] = -1
+        self._n_docs = new_n
+        self.doc_clusters = self._doc_clusters_buf[:new_n]
+        self.doc_to_pos = self._doc_to_pos_buf[:new_n]
+
+        for off, (cid, is_er) in enumerate(zip(new_cids, erased_flags)):
+            rid = old_n + off
+            if is_er:
+                self.doc_clusters[rid] = IVF_UNASSIGNED
+                continue
+            if 0 <= cid < self.nlist and not bool(self._dead_mask[cid]):
+                self.doc_clusters[rid] = np.uint16(cid)
+                self.cluster_active_counts[cid] += 1
+            else:
+                self.doc_clusters[rid] = IVF_UNASSIGNED
+            self._add_delta_id(rid)
+
+    def update_wal_row(self, idx: int, new_cid: int) -> None:
+        """Replay a live WAL update for row `idx`, clearing any old CSR/FastScan slot cleanly."""
+        i = int(idx)
+        if i < 0 or i >= self._n_docs:
+            raise IndexError(f"IVF doc_id {i} out of range [0, {self._n_docs})")
+        nc = int(new_cid)
+        self._clear_csr_slot(i)
+        old_c = int(self.doc_clusters[i])
+        if 0 <= old_c < self.nlist and old_c == nc and not bool(self._dead_mask[old_c]):
+            # Same live cluster: keep active count & centroid intact; only CSR slot cleared and routed to delta.
+            self.doc_clusters[i] = np.uint16(nc)
+        else:
+            self.doc_clusters[i] = IVF_UNASSIGNED
+            if 0 <= old_c < self.nlist:
+                self._decrement_cluster(old_c)
+            if 0 <= nc < self.nlist and not bool(self._dead_mask[nc]):
+                self.doc_clusters[i] = np.uint16(nc)
+                self.cluster_active_counts[nc] += 1
         self._add_delta_id(i)
 
     def erase_row(self, idx: int, all_erased: bool = False) -> None:

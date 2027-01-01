@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import numpy as np
 
@@ -1603,6 +1603,551 @@ def dual_plane_search_cpu(
     )
 
 
+def kbm25_build_batch(
+    texts: Sequence[object],
+    key_salt: bytes | bytearray | memoryview,
+    k1: float = 1.2,
+    b: float = 0.75,
+    max_doc_tokens: int = 4096,
+    fold_u16: np.ndarray | None = None,
+    flags_u8: np.ndarray | None = None,
+    fallback_fn: object | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Multi-threaded C99 KeyedBM25 batch build returning compacted 128-doc BMW arrays."""
+    if _fast_cpu is None:
+        raise RuntimeError("Native C99 extension _fast_cpu is not available.")
+    fold_c = np.ascontiguousarray(fold_u16, dtype=np.uint16).reshape(-1) if fold_u16 is not None else None
+    flags_c = np.ascontiguousarray(flags_u8, dtype=np.uint8).reshape(-1) if flags_u8 is not None else None
+    th_b, to_b, df_b, po_b, dl_b, total_dl = _fast_cpu.kbm25_build_batch(
+        texts,
+        bytes(key_salt),
+        float(k1),
+        float(b),
+        int(max_doc_tokens),
+        fold_c,
+        flags_c,
+        fallback_fn,
+    )
+    return (
+        np.frombuffer(th_b, dtype=np.uint64).copy(),
+        np.frombuffer(to_b, dtype=np.uint64).copy(),
+        np.frombuffer(df_b, dtype=np.uint32).copy(),
+        np.frombuffer(po_b, dtype=np.uint8).copy(),
+        np.frombuffer(dl_b, dtype=np.uint16).copy(),
+        int(total_dl),
+    )
+
+
+def kbm25_tokenize_batch(
+    texts: Sequence[object],
+    key_salt: bytes | bytearray | memoryview,
+    max_doc_tokens: int = 4096,
+    start_rid: int = 0,
+    fold_u16: np.ndarray | None = None,
+    flags_u8: np.ndarray | None = None,
+    fallback_fn: object | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Multi-threaded C99 KeyedBM25 incremental batch tokenizer and BLAKE2b-64 hasher."""
+    if _fast_cpu is None:
+        raise RuntimeError("Native C99 extension _fast_cpu is not available.")
+    fold_c = np.ascontiguousarray(fold_u16, dtype=np.uint16).reshape(-1) if fold_u16 is not None else None
+    flags_c = np.ascontiguousarray(flags_u8, dtype=np.uint8).reshape(-1) if flags_u8 is not None else None
+    ph_b, pd_b, pt_b, dl_b, added_dl = _fast_cpu.kbm25_tokenize_batch(
+        texts,
+        bytes(key_salt),
+        int(max_doc_tokens),
+        int(start_rid),
+        fold_c,
+        flags_c,
+        fallback_fn,
+    )
+    return (
+        np.frombuffer(ph_b, dtype=np.uint64).copy(),
+        np.frombuffer(pd_b, dtype=np.uint32).copy(),
+        np.frombuffer(pt_b, dtype=np.uint8).copy(),
+        np.frombuffer(dl_b, dtype=np.uint16).copy(),
+        int(added_dl),
+    )
+
+
+def kbm25_compact_merge(
+    term_hashes_u64: np.ndarray,
+    term_offsets_u64: np.ndarray,
+    term_df_u32: np.ndarray,
+    postings_u8: np.ndarray,
+    n_terms: int,
+    dl_u16: np.ndarray,
+    n_docs: int,
+    k1: float,
+    b: float,
+    avgdl: float,
+    superseded_mask: np.ndarray | None = None,
+    erased_mask: np.ndarray | None = None,
+    delta_hashes_u64: np.ndarray | None = None,
+    delta_doc_ids_u32: np.ndarray | None = None,
+    delta_tfs_u8: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Multi-threaded C99 streaming 2-way BMW compaction merge."""
+    if _fast_cpu is None:
+        raise RuntimeError("Native C99 extension _fast_cpu is not available.")
+    th = np.ascontiguousarray(term_hashes_u64, dtype=np.uint64).reshape(-1)
+    to = np.ascontiguousarray(term_offsets_u64, dtype=np.uint64).reshape(-1)
+    tdf = np.ascontiguousarray(term_df_u32, dtype=np.uint32).reshape(-1)
+    po = np.ascontiguousarray(postings_u8, dtype=np.uint8).reshape(-1)
+    dl = np.ascontiguousarray(dl_u16, dtype=np.uint16).reshape(-1)
+    sup = np.ascontiguousarray(superseded_mask, dtype=np.uint8).reshape(-1) if superseded_mask is not None else None
+    er = np.ascontiguousarray(erased_mask, dtype=np.uint8).reshape(-1) if erased_mask is not None else None
+    dh = np.ascontiguousarray(delta_hashes_u64, dtype=np.uint64).reshape(-1) if delta_hashes_u64 is not None else None
+    dd = np.ascontiguousarray(delta_doc_ids_u32, dtype=np.uint32).reshape(-1) if delta_doc_ids_u32 is not None else None
+    dt = np.ascontiguousarray(delta_tfs_u8, dtype=np.uint8).reshape(-1) if delta_tfs_u8 is not None else None
+    nth_b, nto_b, ndf_b, npo_b = _fast_cpu.kbm25_compact_merge(
+        th, to, tdf, po, int(n_terms), dl, int(n_docs), float(k1), float(b), float(avgdl),
+        sup, er, dh, dd, dt,
+    )
+    return (
+        np.frombuffer(nth_b, dtype=np.uint64).copy(),
+        np.frombuffer(nto_b, dtype=np.uint64).copy(),
+        np.frombuffer(ndf_b, dtype=np.uint32).copy(),
+        np.frombuffer(npo_b, dtype=np.uint8).copy(),
+    )
+
+
+def lexbloom_encode_batch(
+    texts: Iterable[object],
+    salt: bytes | bytearray | memoryview,
+    n_bits: int = 1024,
+    max_tokens: int = 96,
+    fold_u16: np.ndarray | None = None,
+    flags_u8: np.ndarray | None = None,
+    fallback_fn: object | None = None,
+) -> np.ndarray:
+    """Multi-threaded C99 LexBloom tokenizer and keyed BLAKE2b-128 bit-filter encoder."""
+    if _fast_cpu is None:
+        raise RuntimeError("Native C99 extension _fast_cpu is not available.")
+    fold_c = np.ascontiguousarray(fold_u16, dtype=np.uint16).reshape(-1) if fold_u16 is not None else None
+    flags_c = np.ascontiguousarray(flags_u8, dtype=np.uint8).reshape(-1) if flags_u8 is not None else None
+    raw = _fast_cpu.lexbloom_encode_batch(
+        texts,
+        bytes(salt),
+        int(n_bits),
+        int(max_tokens),
+        fold_c,
+        flags_c,
+        fallback_fn,
+    )
+    n_bytes = int(n_bits) // 8
+    n_docs = len(raw) // n_bytes
+    return np.frombuffer(raw, dtype=np.uint8).copy().reshape(n_docs, n_bytes)
+
+
+def _numpy_normalize_rows_f32(
+    x_f32: np.ndarray, want_sum: int = 0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x_c = np.ascontiguousarray(x_f32, dtype=np.float32)
+    if x_c.ndim != 2:
+        raise ValueError(f"normalize_rows_f32 expects a 2D array, got shape {x_c.shape}")
+    n_rows, dim = int(x_c.shape[0]), int(x_c.shape[1])
+    if want_sum not in (0, 1, 2):
+        raise ValueError(f"want_sum must be in {{0, 1, 2}}, got {want_sum}")
+    if n_rows == 0:
+        u_out = np.empty((0, dim), dtype=np.float32)
+        z_out = np.empty(0, dtype=bool)
+        s_out = np.zeros(dim, dtype=np.float64) if want_sum != 0 else np.empty(0, dtype=np.float64)
+        return u_out, z_out, s_out
+    finite_row = np.isfinite(x_c).all(axis=-1)
+    x_clean = np.where(finite_row[:, None], x_c, np.float32(0.0)) if not bool(finite_row.all()) else x_c
+    norms = np.linalg.norm(x_clean, axis=-1, keepdims=True)
+    is_zero = (~finite_row) | (~np.isfinite(norms[:, 0])) | (norms[:, 0] < 1e-6)
+    safe_norms = np.where(is_zero[:, None], np.float32(1.0), norms)
+    u = (x_clean / safe_norms).astype(np.float32, copy=True)
+    if bool(is_zero.any()):
+        u[is_zero] = np.float32(0.0)
+    if want_sum == 0:
+        return u, is_zero.astype(bool, copy=True), np.empty(0, dtype=np.float64)
+    s_f64 = u[~is_zero].astype(np.float64).sum(axis=0) if bool((~is_zero).any()) else np.zeros(dim, dtype=np.float64)
+    if want_sum == 2:
+        return np.empty((0, dim), dtype=np.float32), is_zero.astype(bool, copy=True), np.ascontiguousarray(s_f64, dtype=np.float64)
+    return u, is_zero.astype(bool, copy=True), np.ascontiguousarray(s_f64, dtype=np.float64)
+
+
+def normalize_rows_f32(
+    x_f32: np.ndarray, want_sum: int = 0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Single-pass MT SIMD L2 normalization, finite/zero detection, and optional float64 unit sum."""
+    x_c = np.ascontiguousarray(x_f32, dtype=np.float32)
+    if x_c.ndim != 2:
+        raise ValueError(f"normalize_rows_f32 expects a 2D array, got shape {x_c.shape}")
+    ws = int(want_sum)
+    if ws not in (0, 1, 2):
+        raise ValueError(f"want_sum must be in {{0, 1, 2}}, got {ws}")
+    if _fast_cpu is None:
+        return _numpy_normalize_rows_f32(x_c, want_sum=ws)
+    n_rows, dim = int(x_c.shape[0]), int(x_c.shape[1])
+    u_b, z_b, s_b = _fast_cpu.normalize_rows_f32(x_c, n_rows, dim, ws)
+    u_arr = (
+        np.empty((0, dim), dtype=np.float32)
+        if ws == 2
+        else np.frombuffer(u_b, dtype=np.float32).copy().reshape(n_rows, dim)
+    )
+    z_arr = np.frombuffer(z_b, dtype=np.uint8).astype(bool, copy=True)
+    s_arr = (
+        np.empty(0, dtype=np.float64)
+        if ws == 0
+        else np.frombuffer(s_b, dtype=np.float64).copy()
+    )
+    return u_arr, z_arr, s_arr
+
+
+def _numpy_exrabitq_residual_quantize_batch(
+    z_f32: np.ndarray,
+    centroids_f32: np.ndarray | None = None,
+    doc_clusters_u16: np.ndarray | None = None,
+    *,
+    key_bits: int = 4,
+    search_mode: int = 1,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    z_c = np.ascontiguousarray(z_f32, dtype=np.float32)
+    if z_c.ndim != 2:
+        raise ValueError(f"z_f32 must be 2D, got shape {z_c.shape}")
+    n_rows, dim = int(z_c.shape[0]), int(z_c.shape[1])
+    if (dim % 8) != 0:
+        raise ValueError(f"dim must be a multiple of 8, got {dim}")
+    kb = int(key_bits)
+    if kb not in (1, 4):
+        raise ValueError(f"key_bits must be 1 or 4, got {kb}")
+    sm = int(search_mode)
+    if sm not in (0, 1):
+        raise ValueError(f"search_mode must be 0 or 1, got {sm}")
+    c_c: np.ndarray | None = None
+    nlist = 0
+    if centroids_f32 is not None:
+        c_c = np.ascontiguousarray(centroids_f32, dtype=np.float32)
+        if c_c.ndim != 2 or int(c_c.shape[1]) != dim:
+            raise ValueError(f"centroids_f32 must be 2D with width dim={dim}, got shape {c_c.shape}")
+        nlist = int(c_c.shape[0])
+        if nlist < 0 or nlist > 65534:
+            raise ValueError(f"nlist must be in [0, 65534], got {nlist}")
+    dc_c: np.ndarray | None = None
+    if doc_clusters_u16 is not None:
+        dc_c = np.ascontiguousarray(doc_clusters_u16, dtype=np.uint16).reshape(-1)
+        if int(dc_c.shape[0]) != n_rows:
+            raise ValueError(f"doc_clusters_u16 length {dc_c.shape[0]} != n_rows {n_rows}")
+
+    rb = dim // 8
+    if n_rows == 0:
+        return (
+            np.empty((0, rb), dtype=np.uint8),
+            np.empty((0, 3 * rb if kb == 4 else 0), dtype=np.uint8),
+            np.empty(0, dtype=np.float16),
+            np.empty(0, dtype=np.float16),
+            np.empty(0, dtype=np.float16),
+        )
+    finite_z = np.isfinite(z_c).all(axis=-1)
+    z_clean = np.where(finite_z[:, None], z_c, np.float32(0.0)) if not bool(finite_z.all()) else z_c
+    z_norm = np.linalg.norm(z_clean, axis=-1)
+    bad = (~finite_z) | (~np.isfinite(z_norm)) | (z_norm < 1e-6)
+    if bool(bad.any()):
+        z_clean = z_clean.copy()
+        z_clean[bad] = np.float32(0.0)
+
+    beta = np.zeros(n_rows, dtype=np.float32)
+    r = z_clean.copy()
+    if c_c is not None and dc_c is not None and nlist > 0:
+        valid = (~bad) & (dc_c < nlist)
+        if bool(valid.any()):
+            c_rows = c_c[dc_c[valid]]
+            b_v = np.sum(z_clean[valid] * c_rows, axis=-1, dtype=np.float32)
+            bad_b = ~np.isfinite(b_v)
+            b_v_safe = np.where(bad_b, np.float32(0.0), b_v)
+            r_v = z_clean[valid] - b_v_safe[:, None] * c_rows
+            bad_r = bad_b | (~np.isfinite(r_v).all(axis=-1))
+            if bool(bad_r.any()):
+                r_v = np.where(bad_r[:, None], np.float32(0.0), r_v)
+            beta[valid] = b_v_safe
+            r[valid] = r_v
+    ps, ex3, f1, f4 = _numpy_exrabitq4_quantize_batch(r, key_bits=kb)
+    ex3_out = ex3 if kb == 4 else np.empty((n_rows, 0), dtype=np.uint8)
+    f4_out = f4 if kb == 4 else np.empty(0, dtype=np.float16)
+    return ps, ex3_out, np.clip(beta, -65504.0, 65504.0).astype(np.float16), f1, f4_out
+
+
+def exrabitq_residual_quantize_batch(
+    z_f32: np.ndarray,
+    centroids_f32: np.ndarray | None = None,
+    doc_clusters_u16: np.ndarray | None = None,
+    *,
+    key_bits: int = 4,
+    search_mode: int = 1,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fused MT SIMD residual subtraction, sign packing, and 4-way SIMD ExRaBitQ quantizer."""
+    z_c = np.ascontiguousarray(z_f32, dtype=np.float32)
+    if z_c.ndim != 2:
+        raise ValueError(f"z_f32 must be 2D, got shape {z_c.shape}")
+    n_rows, dim = int(z_c.shape[0]), int(z_c.shape[1])
+    if (dim % 8) != 0:
+        raise ValueError(f"dim must be a multiple of 8, got {dim}")
+    kb = int(key_bits)
+    if kb not in (1, 4):
+        raise ValueError(f"key_bits must be 1 or 4, got {kb}")
+    sm = int(search_mode)
+    if sm not in (0, 1):
+        raise ValueError(f"search_mode must be 0 or 1, got {sm}")
+    c_c: np.ndarray | None = None
+    nlist = 0
+    if centroids_f32 is not None:
+        c_c = np.ascontiguousarray(centroids_f32, dtype=np.float32)
+        if c_c.ndim != 2 or int(c_c.shape[1]) != dim:
+            raise ValueError(f"centroids_f32 must be 2D with width dim={dim}, got shape {c_c.shape}")
+        nlist = int(c_c.shape[0])
+        if nlist < 0 or nlist > 65534:
+            raise ValueError(f"nlist must be in [0, 65534], got {nlist}")
+    dc_c: np.ndarray | None = None
+    if doc_clusters_u16 is not None:
+        dc_c = np.ascontiguousarray(doc_clusters_u16, dtype=np.uint16).reshape(-1)
+        if int(dc_c.shape[0]) != n_rows:
+            raise ValueError(f"doc_clusters_u16 length {dc_c.shape[0]} != n_rows {n_rows}")
+
+    if _fast_cpu is None:
+        return _numpy_exrabitq_residual_quantize_batch(
+            z_c, c_c, dc_c, key_bits=kb, search_mode=sm
+        )
+    s_b, e_b, b_b, f1_b, f4_b = _fast_cpu.exrabitq_residual_quantize_batch(
+        z_c, c_c, dc_c, n_rows, dim, nlist, kb, sm
+    )
+    rb = dim // 8
+    ps = np.frombuffer(s_b, dtype=np.uint8).copy().reshape(n_rows, rb)
+    ex3 = (
+        np.frombuffer(e_b, dtype=np.uint8).copy().reshape(n_rows, 3 * rb)
+        if kb == 4
+        else np.empty((n_rows, 0), dtype=np.uint8)
+    )
+    beta = np.frombuffer(b_b, dtype=np.float16).copy()
+    f1 = np.frombuffer(f1_b, dtype=np.float16).copy()
+    f4 = np.frombuffer(f4_b, dtype=np.float16).copy() if kb == 4 else np.empty(0, dtype=np.float16)
+    return ps, ex3, beta, f1, f4
+
+
+def _numpy_argmax_rows_f32(
+    sims_f32: np.ndarray, dead_mask: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    s_c = np.ascontiguousarray(sims_f32, dtype=np.float32)
+    if s_c.ndim != 2:
+        raise ValueError(f"argmax_rows_f32 expects a 2D array, got shape {s_c.shape}")
+    n_rows, n_cols = int(s_c.shape[0]), int(s_c.shape[1])
+    if n_cols < 0 or n_cols > 65534:
+        raise ValueError(f"n_cols must be in [0, 65534], got {n_cols}")
+    if n_rows > 0 and n_cols == 0:
+        raise ValueError("n_cols must be positive when n_rows > 0")
+    dm: np.ndarray | None = None
+    if dead_mask is not None:
+        dm = np.asarray(dead_mask, dtype=bool).reshape(-1)
+        if int(dm.shape[0]) != n_cols:
+            raise ValueError(f"dead_mask length {dm.shape[0]} != n_cols {n_cols}")
+    if n_rows == 0:
+        return np.empty(0, dtype=np.uint16), np.empty(0, dtype=np.float32)
+    if dm is not None:
+        live_cols = np.flatnonzero(~dm)
+        if live_cols.size == 0:
+            return np.full(n_rows, 65535, dtype=np.uint16), np.full(n_rows, -np.inf, dtype=np.float32)
+        default_col = int(live_cols[0])
+        work = np.where(np.isnan(s_c) | dm[None, :], np.float32(-np.inf), s_c)
+    else:
+        default_col = 0
+        work = np.where(np.isnan(s_c), np.float32(-np.inf), s_c)
+    best_idx = np.argmax(work, axis=1).astype(np.uint16)
+    best_val = work[np.arange(n_rows), best_idx].astype(np.float32, copy=True)
+    all_ninf = np.isneginf(best_val)
+    if bool(all_ninf.any()):
+        best_idx[all_ninf] = np.uint16(default_col)
+    return best_idx, best_val
+
+
+def argmax_rows_f32(
+    sims_f32: np.ndarray, dead_mask: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Multi-threaded SIMD float32 row argmax with optional inline dead-cluster mask."""
+    s_c = np.ascontiguousarray(sims_f32, dtype=np.float32)
+    if s_c.ndim != 2:
+        raise ValueError(f"argmax_rows_f32 expects a 2D array, got shape {s_c.shape}")
+    n_rows, n_cols = int(s_c.shape[0]), int(s_c.shape[1])
+    if n_cols < 0 or n_cols > 65534:
+        raise ValueError(f"n_cols must be in [0, 65534], got {n_cols}")
+    if n_rows > 0 and n_cols == 0:
+        raise ValueError("n_cols must be positive when n_rows > 0")
+    d_c: np.ndarray | None = None
+    if dead_mask is not None:
+        d_c = np.ascontiguousarray(np.asarray(dead_mask, dtype=bool), dtype=np.uint8).reshape(-1)
+        if int(d_c.shape[0]) != n_cols:
+            raise ValueError(f"dead_mask length {d_c.shape[0]} != n_cols {n_cols}")
+    if _fast_cpu is None:
+        return _numpy_argmax_rows_f32(s_c, dead_mask=d_c)
+    a_b, bs_b = _fast_cpu.argmax_rows_f32(s_c, n_rows, n_cols, d_c)
+    return (
+        np.frombuffer(a_b, dtype=np.uint16).copy(),
+        np.frombuffer(bs_b, dtype=np.float32).copy(),
+    )
+
+
+def _numpy_kmeans_argmax_scatter(
+    sims_f32: np.ndarray,
+    x_f32: np.ndarray,
+    sums_f32: np.ndarray,
+    counts_i64: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    s_c = np.ascontiguousarray(sims_f32, dtype=np.float32)
+    x_c = np.ascontiguousarray(x_f32, dtype=np.float32)
+    if s_c.ndim != 2 or x_c.ndim != 2 or s_c.shape[0] != x_c.shape[0]:
+        raise ValueError(f"Incompatible shapes sims={s_c.shape}, x={x_c.shape}")
+    n_rows, n_cols = int(s_c.shape[0]), int(s_c.shape[1])
+    if n_cols < 0 or n_cols > 65534:
+        raise ValueError(f"n_cols must be in [0, 65534], got {n_cols}")
+    if n_rows > 0 and n_cols == 0:
+        raise ValueError("n_cols must be positive when n_rows > 0")
+    assign, best_sim = _numpy_argmax_rows_f32(s_c, dead_mask=None)
+    if n_rows > 0:
+        a_i64 = assign.astype(np.int64)
+        np.add.at(sums_f32, a_i64, x_c)
+        counts_i64 += np.bincount(a_i64, minlength=n_cols).astype(np.int64)
+    return assign, best_sim
+
+
+def kmeans_argmax_scatter(
+    sims_f32: np.ndarray,
+    x_f32: np.ndarray,
+    sums_f32: np.ndarray,
+    counts_i64: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """MT SIMD argmax + O(N) counting sort + deterministic in-place cluster scatter-add."""
+    s_c = np.ascontiguousarray(sims_f32, dtype=np.float32)
+    x_c = np.ascontiguousarray(x_f32, dtype=np.float32)
+    if s_c.ndim != 2 or x_c.ndim != 2 or s_c.shape[0] != x_c.shape[0]:
+        raise ValueError(f"Incompatible shapes sims={s_c.shape}, x={x_c.shape}")
+    n_rows, n_cols = int(s_c.shape[0]), int(s_c.shape[1])
+    if n_cols < 0 or n_cols > 65534:
+        raise ValueError(f"n_cols must be in [0, 65534], got {n_cols}")
+    if n_rows > 0 and n_cols == 0:
+        raise ValueError("n_cols must be positive when n_rows > 0")
+    dim = int(x_c.shape[1])
+    if (
+        not isinstance(sums_f32, np.ndarray)
+        or sums_f32.dtype != np.float32
+        or sums_f32.shape != (n_cols, dim)
+        or not sums_f32.flags.c_contiguous
+        or not sums_f32.flags.writeable
+    ):
+        raise ValueError("sums_f32 must be a writable C-contiguous float32 array of shape (n_cols, dim)")
+    if (
+        not isinstance(counts_i64, np.ndarray)
+        or counts_i64.dtype != np.int64
+        or counts_i64.shape != (n_cols,)
+        or not counts_i64.flags.c_contiguous
+        or not counts_i64.flags.writeable
+    ):
+        raise ValueError("counts_i64 must be a writable C-contiguous int64 array of shape (n_cols,)")
+    if _fast_cpu is None:
+        return _numpy_kmeans_argmax_scatter(s_c, x_c, sums_f32, counts_i64)
+    a_b, bs_b = _fast_cpu.kmeans_argmax_scatter(s_c, x_c, sums_f32, counts_i64, n_rows, n_cols, dim)
+    return (
+        np.frombuffer(a_b, dtype=np.uint16).copy(),
+        np.frombuffer(bs_b, dtype=np.float32).copy(),
+    )
+
+
+def _numpy_fastscan_build_ivf_csr(
+    sign_plane_u8: np.ndarray,
+    beta_f16: np.ndarray,
+    f1b_f16: np.ndarray,
+    doc_clusters_u16: np.ndarray,
+    nlist: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    sp = np.ascontiguousarray(sign_plane_u8, dtype=np.uint8)
+    if sp.ndim != 2:
+        raise ValueError(f"sign_plane_u8 must be 2D, got shape {sp.shape}")
+    b16 = np.ascontiguousarray(beta_f16, dtype=np.float16).reshape(-1)
+    f16 = np.ascontiguousarray(f1b_f16, dtype=np.float16).reshape(-1)
+    dc = np.ascontiguousarray(doc_clusters_u16, dtype=np.uint16).reshape(-1)
+    n_docs, row_bytes = int(sp.shape[0]), int(sp.shape[1])
+    k = int(nlist)
+    if k < 0 or k > 65534:
+        raise ValueError(f"nlist must be in [0, 65534], got {k}")
+    if int(b16.shape[0]) != n_docs or int(f16.shape[0]) != n_docs or int(dc.shape[0]) != n_docs:
+        raise ValueError(
+            f"beta_f16 ({b16.shape[0]}), f1b_f16 ({f16.shape[0]}), and doc_clusters_u16 ({dc.shape[0]}) "
+            f"lengths must equal n_docs ({n_docs})"
+        )
+    assigned = np.flatnonzero(dc < k).astype(np.int32)
+    if assigned.size > 0:
+        order = np.argsort(dc[assigned], kind="stable")
+        doc_ids = np.ascontiguousarray(assigned[order], dtype=np.int32)
+        counts = np.bincount(dc[doc_ids], minlength=k).astype(np.int64)
+    else:
+        doc_ids = np.empty(0, dtype=np.int32)
+        counts = np.zeros(k, dtype=np.int64)
+    offsets = np.zeros(k + 1, dtype=np.int64)
+    if k > 0:
+        np.cumsum(counts, out=offsets[1:])
+    blk_counts = (counts + 31) // 32
+    blk_starts = np.zeros(k, dtype=np.int64)
+    if k > 1:
+        np.cumsum(blk_counts[:-1], out=blk_starts[1:])
+    d2p = np.full(n_docs, -1, dtype=np.int32)
+    if doc_ids.size > 0:
+        d2p[doc_ids] = np.arange(doc_ids.size, dtype=np.int32)
+    ivf_beta = np.ascontiguousarray(b16[doc_ids], dtype=np.float16) if doc_ids.size > 0 else np.empty(0, dtype=np.float16)
+    ivf_f1b = np.ascontiguousarray(f16[doc_ids], dtype=np.float16) if doc_ids.size > 0 else np.empty(0, dtype=np.float16)
+    blk_stride = row_bytes * 32
+    total_blks = int(blk_counts.sum())
+    fs_all = np.empty(total_blks * blk_stride, dtype=np.uint8)
+    if doc_ids.size > 0:
+        sp_sorted = sp[doc_ids]
+        for cid in range(k):
+            r0, r1 = int(offsets[cid]), int(offsets[cid + 1])
+            if r0 < r1:
+                packed = _numpy_fastscan_pack_blocks(sp_sorted[r0:r1])
+                b0 = int(blk_starts[cid]) * blk_stride
+                fs_all[b0 : b0 + packed.size] = packed
+    return offsets, blk_starts, doc_ids, ivf_beta, ivf_f1b, d2p, fs_all
+
+
+def fastscan_build_ivf_csr(
+    sign_plane_u8: np.ndarray,
+    beta_f16: np.ndarray,
+    f1b_f16: np.ndarray,
+    doc_clusters_u16: np.ndarray,
+    nlist: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """O(N) stable counting sort and balanced MT 32-vector FastScan IVF CSR builder."""
+    sp = np.ascontiguousarray(sign_plane_u8, dtype=np.uint8)
+    if sp.ndim != 2:
+        raise ValueError(f"sign_plane_u8 must be 2D, got shape {sp.shape}")
+    n_docs, row_bytes = int(sp.shape[0]), int(sp.shape[1])
+    b16 = np.ascontiguousarray(beta_f16, dtype=np.float16).reshape(-1)
+    f16 = np.ascontiguousarray(f1b_f16, dtype=np.float16).reshape(-1)
+    dc = np.ascontiguousarray(doc_clusters_u16, dtype=np.uint16).reshape(-1)
+    k = int(nlist)
+    if k < 0 or k > 65534:
+        raise ValueError(f"nlist must be in [0, 65534], got {k}")
+    if int(b16.shape[0]) != n_docs or int(f16.shape[0]) != n_docs or int(dc.shape[0]) != n_docs:
+        raise ValueError(
+            f"beta_f16 ({b16.shape[0]}), f1b_f16 ({f16.shape[0]}), and doc_clusters_u16 ({dc.shape[0]}) "
+            f"lengths must equal n_docs ({n_docs})"
+        )
+    if _fast_cpu is None:
+        return _numpy_fastscan_build_ivf_csr(sp, b16, f16, dc, k)
+    off_o, bs_o, dids_o, ib_o, if1_o, d2p_o, fs_o = _fast_cpu.fastscan_build_ivf_csr(
+        sp, b16, f16, dc, n_docs, row_bytes, k
+    )
+    return (
+        np.frombuffer(off_o, dtype=np.int64).copy(),
+        np.frombuffer(bs_o, dtype=np.int64).copy(),
+        np.frombuffer(dids_o, dtype=np.int32).copy(),
+        np.frombuffer(ib_o, dtype=np.float16).copy(),
+        np.frombuffer(if1_o, dtype=np.float16).copy(),
+        np.frombuffer(d2p_o, dtype=np.int32).copy(),
+        np.frombuffer(fs_o, dtype=np.uint8).copy(),
+    )
+
+
 __all__ = [
     "HAS_NATIVE_SIMD",
     "SIMD_BACKEND",
@@ -1623,4 +2168,13 @@ __all__ = [
     "kbm25_bmw_search",
     "kbm25_score_candidates",
     "dual_plane_search_cpu",
+    "kbm25_build_batch",
+    "kbm25_tokenize_batch",
+    "kbm25_compact_merge",
+    "lexbloom_encode_batch",
+    "normalize_rows_f32",
+    "exrabitq_residual_quantize_batch",
+    "argmax_rows_f32",
+    "kmeans_argmax_scatter",
+    "fastscan_build_ivf_csr",
 ]

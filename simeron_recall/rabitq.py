@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import math
 import os
+import struct
 import sys
 from typing import Any
 
@@ -42,15 +43,28 @@ except ImportError:  # pragma: no cover
 
 _MAX_RABITQ_ZSTD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB sanity bound
 
+WAL_VEC_CODEC_EXRABITQ_4B: int = 1
+WAL_VEC_CODEC_EXRABITQ_1B: int = 2
+WAL_VEC_CODEC_LEGACY_RABITQ: int = 3
+
 
 def _zstd_compress_l1(arr: np.ndarray) -> bytes | None:
     if not _HAS_ZSTD:
         return None
-    raw = np.ascontiguousarray(arr, dtype=np.uint8).tobytes()
-    if not raw:
+    c_arr = np.ascontiguousarray(arr, dtype=np.uint8)
+    nbytes = int(c_arr.nbytes)
+    if nbytes == 0:
         return None
-    comp = _zstd.ZstdCompressor(level=1).compress(raw)
-    return comp if len(comp) < len(raw) else None
+    mv = memoryview(c_arr).cast("B")
+    threads = min(8, max(1, int(_simd_cpu.get_num_threads()))) if nbytes >= (1024 * 1024) else 1
+    if threads > 1:
+        try:
+            comp = _zstd.ZstdCompressor(level=1, threads=threads).compress(mv)
+        except Exception:
+            comp = _zstd.ZstdCompressor(level=1).compress(mv)
+    else:
+        comp = _zstd.ZstdCompressor(level=1).compress(mv)
+    return comp if len(comp) < nbytes else None
 
 
 def _zstd_decompress_exact(raw_u8: np.ndarray, expected_bytes: int, label: str) -> bytes:
@@ -169,10 +183,17 @@ class ConformalRaBitQ:
         self.beta_f16: np.ndarray | None = None
         self.f1b_f16: np.ndarray | None = None
         self.f4b_f16: np.ndarray | None = None
+        self._buf_cap: int = 0
+        self._packed_sign_buf: np.ndarray | None = None
+        self._packed_ex3_buf: np.ndarray | None = None
+        self._beta_f16_buf: np.ndarray | None = None
+        self._f1b_f16_buf: np.ndarray | None = None
+        self._f4b_f16_buf: np.ndarray | None = None
+        self._erased_mask_buf: np.ndarray = np.zeros(0, dtype=bool)
         self._cpu_sign_plane: np.ndarray | None = None
         self.alpha_f16: np.ndarray | None = None
         self._alpha_f32_cpu: np.ndarray | None = None
-        self.erased_mask: np.ndarray = np.zeros(0, dtype=bool)
+        self.erased_mask: np.ndarray = self._erased_mask_buf[:0]
         self._n_erased: int = 0
         self._bin_index = None
         self._bin_index_dirty = False
@@ -239,7 +260,104 @@ class ConformalRaBitQ:
         self._ensure_abtt_synced()
         return self._has_abtt_flag
 
-    def _rotate_unit(self, raw_keys: torch.Tensor) -> np.ndarray:
+    def _sync_residual_views(self, n: int) -> None:
+        """Bind public residual array attributes to exact `[:n]` contiguous slice views."""
+        ni = int(n)
+        self.n_entries = ni
+        self.erased_mask = self._erased_mask_buf[:ni]
+        self.packed_sign = self._packed_sign_buf[:ni] if self._packed_sign_buf is not None else None
+        self.beta_f16 = self._beta_f16_buf[:ni] if self._beta_f16_buf is not None else None
+        self.f1b_f16 = self._f1b_f16_buf[:ni] if self._f1b_f16_buf is not None else None
+        if self.key_bits == 4:
+            self.packed_ex3 = self._packed_ex3_buf[:ni] if self._packed_ex3_buf is not None else None
+            self.f4b_f16 = self._f4b_f16_buf[:ni] if self._f4b_f16_buf is not None else None
+        else:
+            self.packed_ex3 = None
+            self.f4b_f16 = None
+
+    def _adopt_residual_buffers(
+        self,
+        sign: np.ndarray,
+        beta: np.ndarray,
+        f1b: np.ndarray,
+        ex3: np.ndarray | None,
+        f4b: np.ndarray | None,
+        erased: np.ndarray,
+    ) -> None:
+        """Adopt exact-sized contiguous arrays as backing buffers and sync views."""
+        n = int(sign.shape[0])
+        self._buf_cap = n
+        self._packed_sign_buf = np.ascontiguousarray(sign, dtype=np.uint8)
+        self._beta_f16_buf = np.ascontiguousarray(beta, dtype=np.float16)
+        self._f1b_f16_buf = np.ascontiguousarray(f1b, dtype=np.float16)
+        if self.key_bits == 4:
+            assert ex3 is not None and f4b is not None
+            self._packed_ex3_buf = np.ascontiguousarray(ex3, dtype=np.uint8)
+            self._f4b_f16_buf = np.ascontiguousarray(f4b, dtype=np.float16)
+        else:
+            self._packed_ex3_buf = None
+            self._f4b_f16_buf = None
+        self._erased_mask_buf = np.ascontiguousarray(erased, dtype=bool)
+        self._sync_residual_views(n)
+
+    def _ensure_residual_capacity(self, min_cap: int, *, exact: bool = False) -> None:
+        """Ensure geometric capacity-doubling backing buffers can hold `min_cap` residual rows."""
+        req = int(min_cap)
+        old_n = self.n_entries
+        rb = self.d_key // 8
+        ex_rb = rb * 3
+
+        # Detect external replacement or missing backing buffers defensively
+        synced = (
+            self._packed_sign_buf is not None
+            and self._beta_f16_buf is not None
+            and self._f1b_f16_buf is not None
+            and self._erased_mask_buf.shape[0] >= self._buf_cap
+            and (self.key_bits != 4 or (self._packed_ex3_buf is not None and self._f4b_f16_buf is not None))
+            and (
+                old_n == 0
+                or (
+                    self.packed_sign is not None
+                    and np.shares_memory(self.packed_sign, self._packed_sign_buf)
+                    and np.shares_memory(self.erased_mask, self._erased_mask_buf)
+                )
+            )
+        )
+        if synced and self._buf_cap >= req:
+            return
+
+        cur_cap = self._buf_cap if synced else old_n
+        new_cap = req if exact else max(64, req, cur_cap * 2)
+
+        new_ps = np.empty((new_cap, rb), dtype=np.uint8)
+        new_b = np.empty(new_cap, dtype=np.float16)
+        new_f1 = np.empty(new_cap, dtype=np.float16)
+        new_em = np.zeros(new_cap, dtype=bool)
+        new_e3 = np.empty((new_cap, ex_rb), dtype=np.uint8) if self.key_bits == 4 else None
+        new_f4 = np.empty(new_cap, dtype=np.float16) if self.key_bits == 4 else None
+
+        if old_n > 0:
+            assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
+            new_ps[:old_n] = self.packed_sign[:old_n]
+            new_b[:old_n] = self.beta_f16[:old_n]
+            new_f1[:old_n] = self.f1b_f16[:old_n]
+            new_em[:old_n] = self.erased_mask[:old_n]
+            if self.key_bits == 4 and new_e3 is not None and new_f4 is not None:
+                assert self.packed_ex3 is not None and self.f4b_f16 is not None
+                new_e3[:old_n] = self.packed_ex3[:old_n]
+                new_f4[:old_n] = self.f4b_f16[:old_n]
+
+        self._buf_cap = new_cap
+        self._packed_sign_buf = new_ps
+        self._beta_f16_buf = new_b
+        self._f1b_f16_buf = new_f1
+        self._packed_ex3_buf = new_e3
+        self._f4b_f16_buf = new_f4
+        self._erased_mask_buf = new_em
+        self._sync_residual_views(old_n)
+
+    def _rotate_unit_with_mask(self, raw_keys: torch.Tensor | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Fast ABTT + L2-normalize + Haar rotation returning `(z_f32[N, D], is_zero_bool[N])`."""
         self._ensure_abtt_synced()
         if isinstance(raw_keys, torch.Tensor):
             rk_np = raw_keys.detach().float().cpu().numpy()
@@ -247,24 +365,47 @@ class ConformalRaBitQ:
             rk_np = np.asarray(raw_keys, dtype=np.float32)
         if rk_np.ndim == 1:
             rk_np = rk_np[None, :]
+        n_rows = int(rk_np.shape[0])
+        if n_rows == 0:
+            return np.empty((0, self.d_key), dtype=np.float32), np.zeros(0, dtype=bool)
         if self._has_abtt_flag:
             xc = rk_np - self._mu_np[None, :]
             if self._pcs_np.size > 0:
                 xc = xc - (xc @ self._pcs_np.T) @ self._pcs_np
         else:
             xc = rk_np
-        finite_row = np.isfinite(xc).all(axis=-1)
-        if not bool(finite_row.all()):
-            xc = np.where(finite_row[:, None], xc, np.float32(0.0))
-        norms = np.linalg.norm(xc, axis=-1, keepdims=True)
-        u = np.where(
-            finite_row[:, None] & np.isfinite(norms) & (norms >= 1e-6),
-            xc / np.maximum(norms, np.float32(1e-6)),
-            np.float32(0.0),
-        ).astype(np.float32, copy=False)
-        if u.ndim == 2 and u.shape[0] == 1 and u.shape[1] == self.d_key and _simd_cpu.HAS_NATIVE_SIMD:
-            return _simd_cpu.matvec_f32(self._Q_T_np, u[0])[None, :]
-        return u @ self.Q_np
+
+        if n_rows == 1 and xc.shape[1] == self.d_key:
+            x0 = np.ascontiguousarray(xc[0], dtype=np.float32)
+            sq = float(np.dot(x0, x0))
+            if (not math.isfinite(sq)) or sq < 1e-12:
+                return np.zeros((1, self.d_key), dtype=np.float32), np.array([True], dtype=bool)
+            u0 = x0 * np.float32(1.0 / math.sqrt(sq))
+            if _simd_cpu.HAS_NATIVE_SIMD:
+                return _simd_cpu.matvec_f32(self._Q_T_np, u0)[None, :], np.array([False], dtype=bool)
+            return (u0[None, :] @ self.Q_np).astype(np.float32, copy=False), np.array([False], dtype=bool)
+
+        norm_fn = getattr(_simd_cpu, "normalize_rows_f32", None)
+        if norm_fn is not None and _simd_cpu.HAS_NATIVE_SIMD:
+            u, is_z_raw, _ = norm_fn(np.ascontiguousarray(xc, dtype=np.float32), want_sum=0)
+            is_zero = np.asarray(is_z_raw, dtype=bool)
+        else:
+            finite_row = np.isfinite(xc).all(axis=-1)
+            if not bool(finite_row.all()):
+                xc = np.where(finite_row[:, None], xc, np.float32(0.0))
+            norms = np.linalg.norm(xc, axis=-1, keepdims=True)
+            is_zero = (~finite_row) | (~np.isfinite(norms[:, 0])) | (norms[:, 0] < 1e-6)
+            u = np.where(
+                (~is_zero)[:, None],
+                xc / np.maximum(norms, np.float32(1e-6)),
+                np.float32(0.0),
+            ).astype(np.float32, copy=False)
+        z = np.ascontiguousarray(u @ self.Q_np, dtype=np.float32)
+        return z, is_zero
+
+    def _rotate_unit(self, raw_keys: torch.Tensor) -> np.ndarray:
+        z, _ = self._rotate_unit_with_mask(raw_keys)
+        return z
 
     def _ensure_dev_proj(self) -> None:
         self._ensure_abtt_synced()
@@ -395,14 +536,75 @@ class ConformalRaBitQ:
         inv_sc = np.where(is_zero, 0.0, np.minimum(1.0 / (c4_norm * alpha4), 65500.0))
         return u_c, None, None, inv_sc.astype(np.float16), p4
 
-    def _add_batch_residual(self, raw_keys: torch.Tensor, batch_size: int = 65536) -> torch.Tensor:
+    def _quantize_residual_fused(
+        self,
+        z_ch: np.ndarray,
+        c_f32: np.ndarray | None,
+        dc_ch: np.ndarray | None,
+        is_zero: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Fused residual subtraction + ExRaBitQ quantize (C99 4-way SIMD with exact NumPy fallback)."""
+        m = int(z_ch.shape[0])
+        res_quant_fn = getattr(_simd_cpu, "exrabitq_residual_quantize_batch", None)
+        if res_quant_fn is not None:
+            z_in = z_ch
+            if is_zero is not None and is_zero.any():
+                z_in = np.where(is_zero[:, None], np.float32(0.0), z_ch)
+            ps_c, ex3_c, beta_c, f1_c, f4_c = res_quant_fn(
+                z_in, c_f32, dc_ch, key_bits=self.key_bits, search_mode=1
+            )
+            return (
+                ps_c,
+                ex3_c if self.key_bits == 4 else None,
+                beta_c,
+                f1_c,
+                f4_c if self.key_bits == 4 else None,
+            )
+
+        # Pure-NumPy / legacy C99 fallback when exrabitq_residual_quantize_batch is unavailable
+        if is_zero is None:
+            z_norms = np.linalg.norm(z_ch, axis=-1)
+            is_z = (~np.isfinite(z_norms)) | (~np.isfinite(z_ch).all(axis=-1)) | (z_norms < 1e-6)
+        else:
+            is_z = is_zero
+        z_clean = np.where(is_z[:, None], np.float32(0.0), z_ch) if is_z.any() else z_ch
+        beta_ch = np.zeros(m, dtype=np.float32)
+        if c_f32 is not None and dc_ch is not None and c_f32.shape[0] > 0:
+            k_c = int(c_f32.shape[0])
+            has_c = (dc_ch < k_c) & (~is_z)
+            if has_c.any():
+                r_ch = z_clean.copy()
+                c_sel = c_f32[dc_ch[has_c]]
+                b_val = np.einsum("ij,ij->i", z_clean[has_c], c_sel)
+                beta_ch[has_c] = b_val
+                r_ch[has_c] = z_clean[has_c] - b_val[:, None] * c_sel
+            else:
+                r_ch = z_clean
+        else:
+            r_ch = z_clean
+        ps_c, ex3_c, f1_c, f4_c = _simd_cpu.exrabitq4_quantize_batch(r_ch, key_bits=self.key_bits)
+        beta_f16 = np.clip(beta_ch, -65504.0, 65504.0).astype(np.float16)
+        return (
+            ps_c,
+            ex3_c if self.key_bits == 4 else None,
+            beta_f16,
+            f1_c,
+            f4_c if self.key_bits == 4 else None,
+        )
+
+    def _add_batch_residual(
+        self,
+        raw_keys: torch.Tensor,
+        batch_size: int = 65536,
+        *,
+        return_anchors: bool = False,
+    ) -> torch.Tensor:
         """Orthogonal Residual IVF-ExRaBitQ (1b or 1b+3b) batch ingest with bounded streaming RAM."""
         N = int(raw_keys.shape[0])
         if N == 0:
             return torch.empty((0, self.d_key), dtype=torch.float32)
 
         old_n = self.n_entries
-        new_erased = np.zeros(N, dtype=bool)
 
         # Bulk first ingest with N >= 16: fit orthogonal centroid(s) (nlist=1 mean or IVF k-means)
         if old_n == 0 and N >= 16:
@@ -418,81 +620,131 @@ class ConformalRaBitQ:
                 min(k, int(self.ivf_nprobe)) if self.ivf_nprobe is not None else recommended_nprobe(k)
             )
 
-            # Rotate all or stream in chunks
+            z_all: np.ndarray | None = None
+            z_all_zero: np.ndarray | None = None
+
             if N <= 200_000:
-                z_all: np.ndarray | None = self._rotate_unit(raw_keys)
+                z_all, z_all_zero = self._rotate_unit_with_mask(raw_keys)
                 if k == 1:
-                    valid_z = np.isfinite(z_all).all(axis=-1) & (np.linalg.norm(np.where(np.isfinite(z_all), z_all, 0.0), axis=-1) >= 1e-6)
+                    valid_z = ~z_all_zero
                     c_mean = z_all[valid_z].mean(axis=0, dtype=np.float64) if bool(valid_z.any()) else np.zeros(self.d_key, dtype=np.float64)
                     c_norm = float(np.linalg.norm(c_mean))
                     c0 = (c_mean / c_norm).astype(np.float32) if (math.isfinite(c_norm) and c_norm > 1e-6) else np.zeros(self.d_key, dtype=np.float32)
                     centroids_f16 = np.ascontiguousarray(c0[None, :].astype(np.float16))
-                    doc_clusters = np.zeros(N, dtype=np.uint16) if (math.isfinite(c_norm) and c_norm > 1e-6) else np.full(N, IVF_UNASSIGNED, dtype=np.uint16)
+                    doc_clusters = (
+                        np.where(z_all_zero, IVF_UNASSIGNED, 0).astype(np.uint16)
+                        if (math.isfinite(c_norm) and c_norm > 1e-6)
+                        else np.full(N, IVF_UNASSIGNED, dtype=np.uint16)
+                    )
                 else:
                     centroids_f16, doc_clusters = fit_spherical_kmeans(
                         z=z_all,
                         nlist=k,
                         d_key=self.d_key,
+                        erased_mask=z_all_zero if z_all_zero.any() else None,
                         n_iter=10,
                         seed=self.seed,
                         device=str(self.device) if self.device.type == "cuda" else "cpu",
+                        z_is_unit_clean=True,
+                        return_assignments=True,
                     )
             else:
-                z_all = None
                 if k == 1:
+                    # Linear mode: compute unit sum in C99 read-only pass (want_sum=2) -> ZERO 2nd corpus rotation!
+                    self._ensure_abtt_synced()
+                    norm_fn = getattr(_simd_cpu, "normalize_rows_f32", None)
+                    use_c_sum = norm_fn is not None and _simd_cpu.HAS_NATIVE_SIMD
                     c_acc = np.zeros(self.d_key, dtype=np.float64)
                     for s in range(0, N, batch_size):
                         e = min(N, s + batch_size)
-                        zc_b = self._rotate_unit(raw_keys[s:e])
-                        valid_b = np.isfinite(zc_b).all(axis=-1)
-                        if bool(valid_b.any()):
-                            c_acc += zc_b[valid_b].sum(axis=0, dtype=np.float64)
-                    c_norm = float(np.linalg.norm(c_acc))
-                    c0 = (c_acc / c_norm).astype(np.float32) if (math.isfinite(c_norm) and c_norm > 1e-6) else np.zeros(self.d_key, dtype=np.float32)
+                        ch = raw_keys[s:e]
+                        xc = ch.detach().float().cpu().numpy() if isinstance(ch, torch.Tensor) else np.asarray(ch, dtype=np.float32)
+                        if self._has_abtt_flag:
+                            xc = xc - self._mu_np[None, :]
+                            if self._pcs_np.size > 0:
+                                xc = xc - (xc @ self._pcs_np.T) @ self._pcs_np
+                        if use_c_sum and norm_fn is not None:
+                            _, _, s_f64 = norm_fn(np.ascontiguousarray(xc, dtype=np.float32), want_sum=2)
+                            c_acc += s_f64
+                        else:
+                            finite_r = np.isfinite(xc).all(axis=-1)
+                            xc_c = np.where(finite_r[:, None], xc, np.float32(0.0)) if not bool(finite_r.all()) else xc
+                            norms = np.linalg.norm(xc_c, axis=-1, keepdims=True)
+                            ok = finite_r & np.isfinite(norms[:, 0]) & (norms[:, 0] >= 1e-6)
+                            if ok.any():
+                                c_acc += (xc_c[ok] / norms[ok]).sum(axis=0, dtype=np.float64)
+                    c_rot = c_acc @ self.Q_np.astype(np.float64)
+                    c_norm = float(np.linalg.norm(c_rot))
+                    c0 = (c_rot / c_norm).astype(np.float32) if (math.isfinite(c_norm) and c_norm > 1e-6) else np.zeros(self.d_key, dtype=np.float32)
                     centroids_f16 = np.ascontiguousarray(c0[None, :].astype(np.float16))
                     doc_clusters = np.zeros(N, dtype=np.uint16) if (math.isfinite(c_norm) and c_norm > 1e-6) else np.full(N, IVF_UNASSIGNED, dtype=np.uint16)
                 else:
-                    # Sample training pool cleanly without materializing all N float32 vectors at once
+                    # Streaming N > 200K: sorted t_ids gather + return_assignments=False (eliminates wasted 262K assign pass!)
                     rng_t = np.random.default_rng(self.seed & 0x7FFFFFFFFFFFFFFF)
                     t_cap = min(N, max(65536, k * 256))
                     t_ids = np.sort(rng_t.choice(N, size=t_cap, replace=False))
-                    z_train = self._rotate_unit(raw_keys[t_ids])
+                    tr_slice = raw_keys[torch.from_numpy(t_ids)] if isinstance(raw_keys, torch.Tensor) else raw_keys[t_ids]
+                    z_train, z_tr_zero = self._rotate_unit_with_mask(tr_slice)
+                    del tr_slice
                     centroids_f16, _ = fit_spherical_kmeans(
                         z=z_train,
                         nlist=k,
                         d_key=self.d_key,
+                        erased_mask=z_tr_zero if z_tr_zero.any() else None,
                         n_iter=10,
                         seed=self.seed,
                         device=str(self.device) if self.device.type == "cuda" else "cpu",
+                        z_is_unit_clean=True,
+                        return_assignments=False,
                     )
-                    del z_train
+                    del z_train, z_tr_zero
                     doc_clusters = np.empty(N, dtype=np.uint16)
 
             c_f32 = np.ascontiguousarray(centroids_f16.astype(np.float32), dtype=np.float32)
             dead_c = np.linalg.norm(c_f32, axis=-1) < 1e-6
             has_dead = bool(dead_c.any())
+            dead_arg = dead_c if has_dead else None
+            argmax_fn = getattr(_simd_cpu, "argmax_rows_f32", None)
 
-            sign_out = np.empty((N, self.d_key // 8), dtype=np.uint8)
-            ex3_out = np.empty((N, (self.d_key // 8) * 3), dtype=np.uint8) if self.key_bits == 4 else None
-            beta_out = np.empty(N, dtype=np.float16)
-            f1b_out = np.empty(N, dtype=np.float16)
-            f4b_out = np.empty(N, dtype=np.float16) if self.key_bits == 4 else None
+            assign_chunk = 4096
+            c_f32_tT = None
+            sims_buf_t = None
+            sims_buf_np = None
+            if z_all is None and k > 1 and not bool(dead_c.all()):
+                c_f32_tT = torch.from_numpy(c_f32).T.contiguous()
+                sims_buf_t = torch.empty((min(assign_chunk, batch_size), k), dtype=torch.float32)
+                sims_buf_np = sims_buf_t.numpy()
+
+            self._ensure_residual_capacity(N, exact=True)
+            assert self._packed_sign_buf is not None and self._beta_f16_buf is not None and self._f1b_f16_buf is not None
 
             for s in range(0, N, batch_size):
                 e = min(N, s + batch_size)
-                z_ch = z_all[s:e] if z_all is not None else self._rotate_unit(raw_keys[s:e])
-                z_norms = np.linalg.norm(z_ch, axis=-1)
-                is_zero = (~np.isfinite(z_norms)) | (~np.isfinite(z_ch).all(axis=-1)) | (z_norms < 1e-6)
-                if is_zero.any():
-                    z_ch = np.where(is_zero[:, None], np.float32(0.0), z_ch)
+                m = e - s
+                if z_all is not None and z_all_zero is not None:
+                    z_ch = z_all[s:e]
+                    is_zero = z_all_zero[s:e]
+                else:
+                    z_ch, is_zero = self._rotate_unit_with_mask(raw_keys[s:e])
+
                 if z_all is None and k > 1:
                     if bool(dead_c.all()):
-                        dc_ch = np.full(e - s, IVF_UNASSIGNED, dtype=np.uint16)
+                        dc_ch = np.full(m, IVF_UNASSIGNED, dtype=np.uint16)
                     else:
-                        sims = z_ch @ c_f32.T
-                        if has_dead:
-                            sims[:, dead_c] = -np.inf
-                        dc_ch = np.argmax(sims, axis=1).astype(np.uint16)
+                        assert c_f32_tT is not None and sims_buf_t is not None and sims_buf_np is not None
+                        dc_ch = np.empty(m, dtype=np.uint16)
+                        for c0 in range(0, m, assign_chunk):
+                            c1 = min(m, c0 + assign_chunk)
+                            cm = c1 - c0
+                            torch.mm(torch.from_numpy(z_ch[c0:c1]), c_f32_tT, out=sims_buf_t[:cm])
+                            sims_np = sims_buf_np[:cm]
+                            if argmax_fn is not None:
+                                dc_blk, _ = argmax_fn(sims_np, dead_mask=dead_arg)
+                            else:
+                                if has_dead:
+                                    sims_np[:, dead_c] = -np.inf
+                                dc_blk = np.argmax(sims_np, axis=1).astype(np.uint16)
+                            dc_ch[c0:c1] = dc_blk
                         if is_zero.any():
                             dc_ch[is_zero] = IVF_UNASSIGNED
                     doc_clusters[s:e] = dc_ch
@@ -503,31 +755,18 @@ class ConformalRaBitQ:
                         dc_ch[is_zero] = IVF_UNASSIGNED
                         doc_clusters[s:e] = dc_ch
 
-                has_c = (dc_ch < k) & (~is_zero)
-                beta_ch = np.zeros(e - s, dtype=np.float32)
-                r_ch = z_ch.copy()
-                if has_c.any():
-                    c_sel = c_f32[dc_ch[has_c]]
-                    b_val = np.einsum("ij,ij->i", z_ch[has_c], c_sel)
-                    beta_ch[has_c] = b_val
-                    r_ch[has_c] = z_ch[has_c] - b_val[:, None] * c_sel
+                ps_c, ex3_c, beta_c, f1_c, f4_c = self._quantize_residual_fused(z_ch, c_f32, dc_ch, is_zero=is_zero)
+                self._packed_sign_buf[s:e] = ps_c
+                self._beta_f16_buf[s:e] = beta_c
+                self._f1b_f16_buf[s:e] = f1_c
+                if self.key_bits == 4 and self._packed_ex3_buf is not None and self._f4b_f16_buf is not None:
+                    assert ex3_c is not None and f4_c is not None
+                    self._packed_ex3_buf[s:e] = ex3_c
+                    self._f4b_f16_buf[s:e] = f4_c
 
-                ps_c, ex3_c, f1_c, f4_c = _simd_cpu.exrabitq4_quantize_batch(r_ch, key_bits=self.key_bits)
-                sign_out[s:e] = ps_c
-                beta_out[s:e] = np.clip(beta_ch, -65504.0, 65504.0).astype(np.float16)
-                f1b_out[s:e] = f1_c
-                if self.key_bits == 4 and ex3_out is not None and f4b_out is not None:
-                    ex3_out[s:e] = ex3_c
-                    f4b_out[s:e] = f4_c
-
-            self.packed_sign = sign_out
-            self.packed_ex3 = ex3_out
-            self.beta_f16 = beta_out
-            self.f1b_f16 = f1b_out
-            self.f4b_f16 = f4b_out
-            self.erased_mask = new_erased
+            self._erased_mask_buf[:N] = False
             self._n_erased = 0
-            self.n_entries = N
+            self._sync_residual_views(N)
 
             self.ivf = IVFRaBitQIndex(
                 d_key=self.d_key,
@@ -537,6 +776,7 @@ class ConformalRaBitQ:
                 seed=self.seed,
                 device="cpu",
             )
+            assert self.packed_sign is not None
             self.ivf.rebuild_csr(
                 self.packed_sign,
                 erased_mask=self.erased_mask,
@@ -545,74 +785,69 @@ class ConformalRaBitQ:
                 Q_T_np=self._Q_T_np,
                 keep_ivf_sign_plane=False,
             )
+            if not return_anchors:
+                return torch.empty((0, self.d_key), dtype=torch.float32)
             bits_0 = np.unpackbits(self.packed_sign, axis=-1)[:, : self.d_key]
             return torch.from_numpy((bits_0.astype(np.float32) * 2.0 - 1.0) * self.inv_sqrt_d)
 
-        # Small initial batch (N < 16) or incremental streaming append: quantize raw unit z with beta=0, cid=0xFFFF
-        s_chunks, e3_chunks, f1_chunks, f4_chunks = [], [], [], []
+        # Small initial batch (N < 16) or incremental streaming append: O(1) amortized geometric backing buffers!
+        new_n = old_n + N
+        self._ensure_residual_capacity(new_n, exact=False)
+        assert self._packed_sign_buf is not None and self._beta_f16_buf is not None and self._f1b_f16_buf is not None
+
         for s in range(0, N, batch_size):
             e = min(N, s + batch_size)
-            z_ch = self._rotate_unit(raw_keys[s:e])
-            z_norms = np.linalg.norm(z_ch, axis=-1)
-            is_zero = (~np.isfinite(z_norms)) | (~np.isfinite(z_ch).all(axis=-1)) | (z_norms < 1e-6)
-            if is_zero.any():
-                z_ch = np.where(is_zero[:, None], np.float32(0.0), z_ch)
-            ps_c, ex3_c, f1_c, f4_c = _simd_cpu.exrabitq4_quantize_batch(z_ch, key_bits=self.key_bits)
-            s_chunks.append(ps_c)
-            f1_chunks.append(f1_c)
-            if self.key_bits == 4:
-                e3_chunks.append(ex3_c)
-                f4_chunks.append(f4_c)
+            z_ch, is_zero = self._rotate_unit_with_mask(raw_keys[s:e])
+            ps_c, ex3_c, _beta_c, f1_c, f4_c = self._quantize_residual_fused(z_ch, None, None, is_zero=is_zero)
+            dst0 = old_n + s
+            dst1 = old_n + e
+            self._packed_sign_buf[dst0:dst1] = ps_c
+            self._beta_f16_buf[dst0:dst1] = np.float16(0.0)
+            self._f1b_f16_buf[dst0:dst1] = f1_c
+            self._erased_mask_buf[dst0:dst1] = False
+            if self.key_bits == 4 and self._packed_ex3_buf is not None and self._f4b_f16_buf is not None:
+                assert ex3_c is not None and f4_c is not None
+                self._packed_ex3_buf[dst0:dst1] = ex3_c
+                self._f4b_f16_buf[dst0:dst1] = f4_c
 
-        new_s = np.ascontiguousarray(np.concatenate(s_chunks, axis=0))
-        new_b = np.zeros(N, dtype=np.float16)
-        new_f1 = np.ascontiguousarray(np.concatenate(f1_chunks, axis=0))
-        new_e3 = np.ascontiguousarray(np.concatenate(e3_chunks, axis=0)) if self.key_bits == 4 else None
-        new_f4 = np.ascontiguousarray(np.concatenate(f4_chunks, axis=0)) if self.key_bits == 4 else None
-
-        self.erased_mask = np.concatenate([self.erased_mask, new_erased]) if old_n > 0 else new_erased
-        if self.packed_sign is None:
-            self.packed_sign = new_s
-            self.beta_f16 = new_b
-            self.f1b_f16 = new_f1
-            self.packed_ex3 = new_e3
-            self.f4b_f16 = new_f4
-        else:
-            assert self.beta_f16 is not None and self.f1b_f16 is not None
-            self.packed_sign = np.ascontiguousarray(np.concatenate([self.packed_sign, new_s], axis=0))
-            self.beta_f16 = np.ascontiguousarray(np.concatenate([self.beta_f16, new_b], axis=0))
-            self.f1b_f16 = np.ascontiguousarray(np.concatenate([self.f1b_f16, new_f1], axis=0))
-            if self.key_bits == 4:
-                assert self.packed_ex3 is not None and self.f4b_f16 is not None and new_e3 is not None and new_f4 is not None
-                self.packed_ex3 = np.ascontiguousarray(np.concatenate([self.packed_ex3, new_e3], axis=0))
-                self.f4b_f16 = np.ascontiguousarray(np.concatenate([self.f4b_f16, new_f4], axis=0))
-        self.n_entries = int(self.packed_sign.shape[0])
+        self._sync_residual_views(new_n)
 
         if self.ivf is not None:
             # Keep delta rows unassigned (cid=0xFFFF) matching beta=0.0 for exact FastScan + ExRaBitQ parity
-            self.ivf.append_delta(list(range(old_n, self.n_entries)))
+            self.ivf.append_delta(list(range(old_n, new_n)))
             if len(self.ivf.delta_ids) > max(8192, self.n_entries // 4):
                 self.rebuild_ivf()
         elif (self.n_entries - self._n_erased) >= 16:
             # Small initial batch (<16) crossed the IVF threshold after incremental appends: build centroid/IVF now!
             self.rebuild_ivf()
 
-        bits_n = np.unpackbits(new_s, axis=-1)[:, : self.d_key]
+        if not return_anchors:
+            return torch.empty((0, self.d_key), dtype=torch.float32)
+        assert self.packed_sign is not None
+        bits_n = np.unpackbits(self.packed_sign[old_n:new_n], axis=-1)[:, : self.d_key]
         return torch.from_numpy((bits_n.astype(np.float32) * 2.0 - 1.0) * self.inv_sqrt_d)
 
-    def add_batch(self, raw_keys: torch.Tensor, batch_size: int = 65536) -> torch.Tensor:
+    def add_batch(
+        self,
+        raw_keys: torch.Tensor,
+        batch_size: int = 65536,
+        *,
+        return_anchors: bool | None = None,
+    ) -> torch.Tensor:
+        want_anchors = (not self.residual_format) if return_anchors is None else bool(return_anchors)
         if self.residual_format:
-            return self._add_batch_residual(raw_keys, batch_size=batch_size)
+            return self._add_batch_residual(raw_keys, batch_size=batch_size, return_anchors=want_anchors)
         N = raw_keys.shape[0]
         if N == 0:
             return torch.empty((0, self.d_key), dtype=torch.float32)
-        u_canon_out = torch.empty((N, self.d_key), dtype=torch.float32)
+        u_canon_out = torch.empty((N, self.d_key), dtype=torch.float32) if want_anchors else torch.empty((0, self.d_key), dtype=torch.float32)
         s_chunks, m_chunks, q4_chunks, a_chunks = [], [], [], []
         for s in range(0, N, batch_size):
             e = min(N, s + batch_size)
             z = self._rotate_unit(raw_keys[s:e])
             u_c, ps, pm, a16, p4 = self._quantize_chunk(z)
-            u_canon_out[s:e] = torch.from_numpy(u_c)
+            if want_anchors:
+                u_canon_out[s:e] = torch.from_numpy(u_c)
             a_chunks.append(a16)
             if self.key_bits == 4:
                 q4_chunks.append(p4)
@@ -734,13 +969,15 @@ class ConformalRaBitQ:
                     z_rec = self._reconstruct_residual_z()
                     if self._n_erased > 0:
                         z_rec[self.erased_mask] = 0.0
-                    ps_n, ex3_n, f1_n, f4_n = _simd_cpu.exrabitq4_quantize_batch(z_rec, key_bits=self.key_bits)
-                    self.packed_sign = ps_n
-                    self.beta_f16 = np.zeros(self.n_entries, dtype=np.float16)
-                    self.f1b_f16 = f1_n
-                    if self.key_bits == 4:
-                        self.packed_ex3 = ex3_n
-                        self.f4b_f16 = f4_n
+                    ps_n, ex3_n, _b_n, f1_n, f4_n = self._quantize_residual_fused(z_rec, None, None, is_zero=self.erased_mask if self._n_erased > 0 else None)
+                    self._adopt_residual_buffers(
+                        ps_n,
+                        np.zeros(self.n_entries, dtype=np.float16),
+                        f1_n,
+                        ex3_n,
+                        f4_n,
+                        self.erased_mask.copy(),
+                    )
                 self.ivf = None
                 return None
 
@@ -803,24 +1040,11 @@ class ConformalRaBitQ:
                     seed=self.seed,
                     device=str(self.device) if self.device.type == "cuda" else "cpu",
                 )
-            c32 = c16.astype(np.float32)
-            has_c = (~self.erased_mask) & (dc < k)
-            beta_new = np.zeros(self.n_entries, dtype=np.float32)
-            r_new = z_rec.copy()
-            if has_c.any():
-                csel = c32[dc[has_c]]
-                bv = np.einsum("ij,ij->i", z_rec[has_c], csel)
-                beta_new[has_c] = bv
-                r_new[has_c] = z_rec[has_c] - bv[:, None] * csel
-            if self._n_erased > 0:
-                r_new[self.erased_mask] = 0.0
-            ps_n, ex3_n, f1_n, f4_n = _simd_cpu.exrabitq4_quantize_batch(r_new, key_bits=self.key_bits)
-            self.packed_sign = ps_n
-            self.beta_f16 = np.clip(beta_new, -65504.0, 65504.0).astype(np.float16)
-            self.f1b_f16 = f1_n
-            if self.key_bits == 4:
-                self.packed_ex3 = ex3_n
-                self.f4b_f16 = f4_n
+            c32 = np.ascontiguousarray(c16.astype(np.float32), dtype=np.float32)
+            ps_n, ex3_n, beta_n, f1_n, f4_n = self._quantize_residual_fused(
+                z_rec, c32, dc, is_zero=self.erased_mask if self._n_erased > 0 else None
+            )
+            self._adopt_residual_buffers(ps_n, beta_n, f1_n, ex3_n, f4_n, self.erased_mask.copy())
             self.ivf = IVFRaBitQIndex(
                 d_key=self.d_key,
                 centroids_f16=c16,
@@ -913,11 +1137,8 @@ class ConformalRaBitQ:
             raise IndexError(f"RaBitQ record_id {idx} out of range [0, {self.n_entries})")
         if self.residual_format:
             assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
-            z = self._rotate_unit(new_raw_key.reshape(1, -1))
-            z_norm = float(np.linalg.norm(z[0]))
-            if not (math.isfinite(z_norm) and z_norm >= 1e-6 and bool(np.isfinite(z).all())):
-                z = np.zeros_like(z)
-            ps, ex3, f1, f4 = _simd_cpu.exrabitq4_quantize_batch(z, key_bits=self.key_bits)
+            z, is_z = self._rotate_unit_with_mask(new_raw_key.reshape(1, -1))
+            ps, ex3, _b, f1, f4 = self._quantize_residual_fused(z, None, None, is_zero=is_z)
             if bool(self.erased_mask[idx]):
                 self.erased_mask[idx] = False
                 self._n_erased = max(0, self._n_erased - 1)
@@ -925,10 +1146,11 @@ class ConformalRaBitQ:
             self.beta_f16[idx] = np.float16(0.0)
             self.f1b_f16[idx] = f1[0]
             if self.key_bits == 4 and self.packed_ex3 is not None and self.f4b_f16 is not None:
+                assert ex3 is not None and f4 is not None
                 self.packed_ex3[idx] = ex3[0]
                 self.f4b_f16[idx] = f4[0]
             if self.ivf is not None:
-                # Zero old CSR/FastScan slot & emptied centroid; route updated row via delta (cid=0xFFFF, beta=0)
+                # Zero old CSR/FastScan slot (strided zero-alloc) & emptied centroid; route via delta (cid=0xFFFF, beta=0)
                 self.ivf.update_row(idx)
             return
         assert self.alpha_f16 is not None
@@ -1045,6 +1267,395 @@ class ConformalRaBitQ:
                 self._mu_dev.zero_()
             if self._pcs_dev is not None:
                 self._pcs_dev.zero_()
+
+    # ------------------------------------------------------------------
+    # WAL Quantized Vector Persistence & Zero-Embedder Replay Helpers
+    # ------------------------------------------------------------------
+
+    def _expected_wal_codec(self) -> int:
+        if self.residual_format:
+            return WAL_VEC_CODEC_EXRABITQ_4B if self.key_bits == 4 else WAL_VEC_CODEC_EXRABITQ_1B
+        return WAL_VEC_CODEC_LEGACY_RABITQ
+
+    def _expected_wal_blob_size(self, vec_codec: int) -> int:
+        rb = self.d_key // 8
+        if vec_codec == WAL_VEC_CODEC_EXRABITQ_4B:
+            return 9 + 4 * rb
+        if vec_codec == WAL_VEC_CODEC_EXRABITQ_1B:
+            return 7 + rb
+        if vec_codec == WAL_VEC_CODEC_LEGACY_RABITQ:
+            if self.key_bits == 4:
+                return 6 + 4 * rb
+            if self.key_bits == 2:
+                return 6 + 2 * rb
+            return 6 + rb
+        raise ValueError(f"Unsupported WAL vec_codec={vec_codec}")
+
+    def export_row_wal(self, rid: int) -> tuple[int, bytes]:
+        """Serialize quantized row `rid` for WAL append/update replay without re-embedding.
+
+        Returns `(vec_codec, blob)`:
+          - `1` (`EXRABITQ_4B`):   `<BH` (flags, cid) + beta_f16 + f1b_f16 + f4b_f16 + sign[D/8] + ex3[3*D/8]
+          - `2` (`EXRABITQ_1B`):   `<BH` (flags, cid) + beta_f16 + f1b_f16 + sign[D/8]
+          - `3` (`LEGACY_RABITQ`): `<BBH` (flags, key_bits, cid) + alpha_f16 + packed payload
+        """
+        i = int(rid)
+        if i < 0 or i >= self.n_entries:
+            raise IndexError(f"RaBitQ record_id {i} out of range [0, {self.n_entries})")
+        is_er = bool(self.erased_mask[i])
+        flags = 1 if is_er else 0
+        cid = IVF_UNASSIGNED if (is_er or self.ivf is None) else int(self.ivf.doc_clusters[i])
+        f16_le = np.dtype("<f2")
+
+        if self.residual_format:
+            assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
+            b_bytes = self.beta_f16[i : i + 1].astype(f16_le, copy=False).tobytes()
+            f1_bytes = self.f1b_f16[i : i + 1].astype(f16_le, copy=False).tobytes()
+            s_bytes = self.packed_sign[i].tobytes()
+            if self.key_bits == 4:
+                assert self.packed_ex3 is not None and self.f4b_f16 is not None
+                f4_bytes = self.f4b_f16[i : i + 1].astype(f16_le, copy=False).tobytes()
+                e3_bytes = self.packed_ex3[i].tobytes()
+                return (
+                    WAL_VEC_CODEC_EXRABITQ_4B,
+                    struct.pack("<BH", flags, cid) + b_bytes + f1_bytes + f4_bytes + s_bytes + e3_bytes,
+                )
+            return (
+                WAL_VEC_CODEC_EXRABITQ_1B,
+                struct.pack("<BH", flags, cid) + b_bytes + f1_bytes + s_bytes,
+            )
+
+        assert self.alpha_f16 is not None
+        a_bytes = self.alpha_f16[i : i + 1].astype(f16_le, copy=False).tobytes()
+        hdr = struct.pack("<BBH", flags, self.key_bits, cid) + a_bytes
+        if self.key_bits == 4:
+            assert self.packed_4bit is not None
+            payload = self.packed_4bit[i].tobytes()
+        elif self.key_bits == 2:
+            assert self.packed_sign is not None and self.packed_mag is not None
+            payload = self.packed_sign[i].tobytes() + self.packed_mag[i].tobytes()
+        else:
+            assert self.packed_sign is not None
+            payload = self.packed_sign[i].tobytes()
+        return WAL_VEC_CODEC_LEGACY_RABITQ, hdr + payload
+
+    def _decode_wal_blob(self, vec_codec: int, blob: bytes) -> dict[str, Any]:
+        exp_codec = self._expected_wal_codec()
+        if int(vec_codec) != exp_codec:
+            raise ValueError(
+                f"WAL vec_codec mismatch: got {vec_codec}, expected {exp_codec} "
+                f"(residual={self.residual_format}, key_bits={self.key_bits})"
+            )
+        if not isinstance(blob, (bytes, bytearray, memoryview)):
+            raise TypeError(f"WAL blob must be bytes-like, got {type(blob).__name__}")
+        raw = bytes(blob)
+        exp_sz = self._expected_wal_blob_size(exp_codec)
+        if len(raw) != exp_sz:
+            raise ValueError(f"Invalid WAL blob size {len(raw)} != expected {exp_sz} for codec {exp_codec}")
+
+        rb = self.d_key // 8
+        f16_le = np.dtype("<f2")
+        if exp_codec == WAL_VEC_CODEC_EXRABITQ_4B:
+            flags, cid = struct.unpack_from("<BH", raw, 0)
+            if flags & ~1:
+                raise ValueError(f"Unsupported flags=0x{flags:02x} in EXRABITQ_4B WAL blob")
+            beta = np.frombuffer(raw, dtype=f16_le, count=1, offset=3)[0].astype(np.float16)
+            f1b = np.frombuffer(raw, dtype=f16_le, count=1, offset=5)[0].astype(np.float16)
+            f4b = np.frombuffer(raw, dtype=f16_le, count=1, offset=7)[0].astype(np.float16)
+            if not (math.isfinite(float(beta)) and math.isfinite(float(f1b)) and math.isfinite(float(f4b))):
+                raise ValueError("Non-finite float16 scale in EXRABITQ_4B WAL blob")
+            sign = np.frombuffer(raw, dtype=np.uint8, count=rb, offset=9)
+            ex3 = np.frombuffer(raw, dtype=np.uint8, count=3 * rb, offset=9 + rb)
+            return {
+                "erased": bool(flags & 1),
+                "cid": int(cid),
+                "beta": beta,
+                "f1b": f1b,
+                "f4b": f4b,
+                "sign": sign,
+                "ex3": ex3,
+            }
+        if exp_codec == WAL_VEC_CODEC_EXRABITQ_1B:
+            flags, cid = struct.unpack_from("<BH", raw, 0)
+            if flags & ~1:
+                raise ValueError(f"Unsupported flags=0x{flags:02x} in EXRABITQ_1B WAL blob")
+            beta = np.frombuffer(raw, dtype=f16_le, count=1, offset=3)[0].astype(np.float16)
+            f1b = np.frombuffer(raw, dtype=f16_le, count=1, offset=5)[0].astype(np.float16)
+            if not (math.isfinite(float(beta)) and math.isfinite(float(f1b))):
+                raise ValueError("Non-finite float16 scale in EXRABITQ_1B WAL blob")
+            sign = np.frombuffer(raw, dtype=np.uint8, count=rb, offset=7)
+            return {
+                "erased": bool(flags & 1),
+                "cid": int(cid),
+                "beta": beta,
+                "f1b": f1b,
+                "sign": sign,
+            }
+
+        flags, kb_b, cid = struct.unpack_from("<BBH", raw, 0)
+        if flags & ~1:
+            raise ValueError(f"Unsupported flags=0x{flags:02x} in LEGACY_RABITQ WAL blob")
+        if int(kb_b) != self.key_bits:
+            raise ValueError(f"LEGACY_RABITQ WAL blob key_bits={kb_b} != index key_bits={self.key_bits}")
+        alpha = np.frombuffer(raw, dtype=f16_le, count=1, offset=4)[0].astype(np.float16)
+        if not math.isfinite(float(alpha)):
+            raise ValueError("Non-finite alpha_f16 in LEGACY_RABITQ WAL blob")
+        out: dict[str, Any] = {"erased": bool(flags & 1), "cid": int(cid), "alpha": alpha}
+        if self.key_bits == 4:
+            out["p4"] = np.frombuffer(raw, dtype=np.uint8, count=4 * rb, offset=6)
+        elif self.key_bits == 2:
+            out["sign"] = np.frombuffer(raw, dtype=np.uint8, count=rb, offset=6)
+            out["mag"] = np.frombuffer(raw, dtype=np.uint8, count=rb, offset=6 + rb)
+        else:
+            out["sign"] = np.frombuffer(raw, dtype=np.uint8, count=rb, offset=6)
+        return out
+
+    def _validate_residual_wal_row(self, d: dict[str, Any]) -> None:
+        """Fail-closed validation of a decoded residual WAL row against live IVF centroid state."""
+        if d["erased"]:
+            return
+        cid = int(d["cid"])
+        beta = float(d["beta"])
+        if cid == IVF_UNASSIGNED:
+            if abs(beta) > 1e-6:
+                raise ValueError(
+                    f"Residual WAL row has cid=IVF_UNASSIGNED (0xFFFF) with non-zero beta={beta}"
+                )
+            return
+        if self.ivf is None:
+            raise ValueError(
+                f"Residual WAL row references cluster cid={cid}, but index has no IVF centroids (ivf=None)"
+            )
+        if cid < 0 or cid >= self.ivf.nlist:
+            raise ValueError(
+                f"Residual WAL row cluster cid={cid} out of range for nlist={self.ivf.nlist}"
+            )
+        if bool(self.ivf.dead_cluster_mask[cid]):
+            raise ValueError(
+                f"Residual WAL row references dead/zeroed cluster cid={cid}"
+            )
+
+    def append_quantized_wal_batch(self, vec_codec: int, blobs: list[bytes] | bytes) -> None:
+        """Append pre-quantized WAL blobs bit-exactly with ZERO embedder calls and ZERO re-clustering."""
+        if isinstance(blobs, (bytes, bytearray, memoryview)):
+            raw_all = bytes(blobs)
+            if not raw_all:
+                return
+            exp_sz = self._expected_wal_blob_size(int(vec_codec))
+            if (len(raw_all) % exp_sz) != 0:
+                raise ValueError(
+                    f"Concatenated WAL payload length {len(raw_all)} not divisible by row size {exp_sz} for codec {vec_codec}"
+                )
+            blob_list: list[bytes] = [raw_all[i : i + exp_sz] for i in range(0, len(raw_all), exp_sz)]
+        else:
+            blob_list = list(blobs)
+        m = len(blob_list)
+        if m == 0:
+            return
+        # Validate and decode ALL blobs before mutating any state (atomic fail-closed replay)
+        decoded = [self._decode_wal_blob(vec_codec, b) for b in blob_list]
+        if self.residual_format:
+            for d in decoded:
+                self._validate_residual_wal_row(d)
+        old_n = self.n_entries
+        new_n = old_n + m
+        cids = [d["cid"] for d in decoded]
+        er_flags = [d["erased"] for d in decoded]
+
+        if self.residual_format:
+            self._ensure_residual_capacity(new_n, exact=False)
+            assert self._packed_sign_buf is not None and self._beta_f16_buf is not None and self._f1b_f16_buf is not None
+            added_erased = 0
+            for off, d in enumerate(decoded):
+                dst = old_n + off
+                if d["erased"]:
+                    self._packed_sign_buf[dst].fill(0)
+                    self._beta_f16_buf[dst] = np.float16(0.0)
+                    self._f1b_f16_buf[dst] = np.float16(0.0)
+                    self._erased_mask_buf[dst] = True
+                    if self.key_bits == 4 and self._packed_ex3_buf is not None and self._f4b_f16_buf is not None:
+                        self._packed_ex3_buf[dst].fill(0)
+                        self._f4b_f16_buf[dst] = np.float16(0.0)
+                    added_erased += 1
+                else:
+                    self._packed_sign_buf[dst] = d["sign"]
+                    self._beta_f16_buf[dst] = d["beta"]
+                    self._f1b_f16_buf[dst] = d["f1b"]
+                    self._erased_mask_buf[dst] = False
+                    if self.key_bits == 4 and self._packed_ex3_buf is not None and self._f4b_f16_buf is not None:
+                        self._packed_ex3_buf[dst] = d["ex3"]
+                        self._f4b_f16_buf[dst] = d["f4b"]
+            self._n_erased += added_erased
+            self._sync_residual_views(new_n)
+            if self.ivf is not None:
+                self.ivf.append_wal_rows(cids, er_flags)
+                if any((not er) and (cid != IVF_UNASSIGNED) for cid, er in zip(cids, er_flags)):
+                    assert self.packed_sign is not None
+                    self.ivf.rebuild_csr(
+                        self.packed_sign,
+                        erased_mask=self.erased_mask,
+                        beta_f16=self.beta_f16,
+                        f1b_f16=self.f1b_f16,
+                        Q_T_np=self._Q_T_np,
+                        keep_ivf_sign_plane=False,
+                    )
+                if len(self.ivf.delta_ids) > max(8192, self.n_entries // 4):
+                    self.rebuild_ivf()
+            return
+
+        # Legacy RaBitQ (1-bit / 2-bit / 4-bit)
+        rb = self.d_key // 8
+        new_a = np.empty(m, dtype=np.float16)
+        new_er = np.zeros(m, dtype=bool)
+        if self.key_bits == 4:
+            new_p4 = np.zeros((m, 4 * rb), dtype=np.uint8)
+            for off, d in enumerate(decoded):
+                new_er[off] = d["erased"]
+                if d["erased"]:
+                    new_a[off] = np.float16(0.0)
+                else:
+                    new_a[off] = d["alpha"]
+                    new_p4[off] = d["p4"]
+            self.packed_4bit = (
+                np.ascontiguousarray(new_p4)
+                if self.packed_4bit is None
+                else np.ascontiguousarray(np.concatenate([self.packed_4bit, new_p4], axis=0))
+            )
+            self.alpha_f16 = (
+                np.ascontiguousarray(new_a)
+                if self.alpha_f16 is None
+                else np.ascontiguousarray(np.concatenate([self.alpha_f16, new_a], axis=0))
+            )
+        else:
+            new_s = np.zeros((m, rb), dtype=np.uint8)
+            new_m = np.zeros((m, rb), dtype=np.uint8) if self.key_bits == 2 else None
+            for off, d in enumerate(decoded):
+                new_er[off] = d["erased"]
+                if d["erased"]:
+                    new_a[off] = np.float16(65504.0)
+                else:
+                    new_a[off] = d["alpha"]
+                    new_s[off] = d["sign"]
+                    if self.key_bits == 2 and new_m is not None:
+                        new_m[off] = d["mag"]
+            self.packed_sign = (
+                np.ascontiguousarray(new_s)
+                if self.packed_sign is None
+                else np.ascontiguousarray(np.concatenate([self.packed_sign, new_s], axis=0))
+            )
+            self.alpha_f16 = (
+                np.ascontiguousarray(new_a)
+                if self.alpha_f16 is None
+                else np.ascontiguousarray(np.concatenate([self.alpha_f16, new_a], axis=0))
+            )
+            if self.key_bits == 2 and new_m is not None:
+                self.packed_mag = (
+                    np.ascontiguousarray(new_m)
+                    if self.packed_mag is None
+                    else np.ascontiguousarray(np.concatenate([self.packed_mag, new_m], axis=0))
+                )
+        self.erased_mask = np.concatenate([self.erased_mask, new_er]) if old_n > 0 else new_er
+        self._n_erased += int(np.count_nonzero(new_er))
+        self.n_entries = new_n
+        self.rebuild_index()
+        if self.ivf is not None:
+            self.ivf.append_wal_rows(cids, er_flags)
+            if len(self.ivf.delta_ids) > max(8192, self.n_entries // 4):
+                self.rebuild_ivf()
+        elif self._should_auto_build_ivf() and (self.n_entries - self._n_erased) >= 16:
+            self.build_ivf(
+                nlist=self.ivf_nlist if (self.ivf_nlist and self.ivf_nlist > 0) else None,
+                nprobe=self.ivf_nprobe,
+            )
+
+    @torch.no_grad()
+    def update_row_wal(self, rid: int, vec_codec: int, blob: bytes) -> None:
+        """Overwrite row `rid` from a pre-quantized WAL blob bit-exactly with ZERO embedder calls."""
+        i = int(rid)
+        if i < 0 or i >= self.n_entries:
+            raise IndexError(f"RaBitQ record_id {i} out of range [0, {self.n_entries})")
+        d = self._decode_wal_blob(vec_codec, blob)
+        if self.residual_format:
+            self._validate_residual_wal_row(d)
+        if d["erased"]:
+            self.erase_row(i)
+            return
+
+        if bool(self.erased_mask[i]):
+            self.erased_mask[i] = False
+            self._n_erased = max(0, self._n_erased - 1)
+
+        if self.residual_format:
+            assert self.packed_sign is not None and self.beta_f16 is not None and self.f1b_f16 is not None
+            self.packed_sign[i] = d["sign"]
+            self.beta_f16[i] = d["beta"]
+            self.f1b_f16[i] = d["f1b"]
+            if self.key_bits == 4 and self.packed_ex3 is not None and self.f4b_f16 is not None:
+                self.packed_ex3[i] = d["ex3"]
+                self.f4b_f16[i] = d["f4b"]
+            if self.ivf is not None:
+                cid = int(d["cid"])
+                self.ivf.update_wal_row(i, cid)
+                if cid != IVF_UNASSIGNED:
+                    self.ivf.rebuild_csr(
+                        self.packed_sign,
+                        erased_mask=self.erased_mask,
+                        beta_f16=self.beta_f16,
+                        f1b_f16=self.f1b_f16,
+                        Q_T_np=self._Q_T_np,
+                        keep_ivf_sign_plane=False,
+                    )
+            return
+
+        assert self.alpha_f16 is not None
+        a16 = d["alpha"]
+        if self.key_bits == 4:
+            assert self.packed_4bit is not None
+            p4_row = np.array(d["p4"], dtype=np.uint8, copy=True, order="C")
+            self.packed_4bit[i] = p4_row
+            self.alpha_f16[i] = a16
+            if self._alpha_f32_cpu is not None:
+                self._alpha_f32_cpu[i] = float(a16)
+            if self._cpu_sign_plane is not None:
+                self._cpu_sign_plane[i] = self._extract_sign_plane_from_4bit(p4_row[None, :])[0]
+                self._bin_index = None
+                self._bin_index_dirty = True
+            if self._packed4_dev is not None and self._inv_scale_dev is not None:
+                self._packed4_dev[i].copy_(torch.from_numpy(p4_row).to(self.device))
+                self._inv_scale_dev[i] = float(a16)
+        elif self.key_bits == 2:
+            assert self.packed_sign is not None and self.packed_mag is not None
+            ps_row = np.array(d["sign"], dtype=np.uint8, copy=True, order="C")
+            pm_row = np.array(d["mag"], dtype=np.uint8, copy=True, order="C")
+            self.packed_sign[i] = ps_row
+            self.packed_mag[i] = pm_row
+            self.alpha_f16[i] = a16
+            if self._alpha_f32_cpu is not None:
+                self._alpha_f32_cpu[i] = float(a16)
+            self._bin_index = None
+            self._bin_index_dirty = True
+            if self._packed2_dev is not None and self._inv_scale_dev is not None:
+                sb = np.unpackbits(ps_row[None, :], axis=-1)[:, : self.d_key]
+                mb = np.unpackbits(pm_row[None, :], axis=-1)[:, : self.d_key]
+                c2 = ((sb << 1) | mb).astype(np.uint8)
+                p2 = c2[:, 0::4] | (c2[:, 1::4] << 2) | (c2[:, 2::4] << 4) | (c2[:, 3::4] << 6)
+                c_vec = (sb.astype(np.float32) * 2.0 - 1.0) * np.where(mb > 0, _LM2_C1, _LM2_C0).astype(np.float32)
+                norm = float(np.linalg.norm(c_vec, axis=-1).clip(min=1e-6)[0])
+                a_f = float(a16)
+                inv_sc = 0.0 if a_f >= 60000.0 else (1.0 / (norm * max(a_f, 1e-4)))
+                self._packed2_dev[i].copy_(torch.from_numpy(np.array(p2[0], dtype=np.uint8, copy=True, order="C")).to(self.device))
+                self._inv_scale_dev[i] = inv_sc
+        else:
+            assert self.packed_sign is not None
+            self.packed_sign[i] = d["sign"]
+            self.alpha_f16[i] = a16
+            if self._alpha_f32_cpu is not None:
+                self._alpha_f32_cpu[i] = float(a16)
+            self._bin_index = None
+            self._bin_index_dirty = True
+
+        if self.ivf is not None:
+            self.ivf.update_wal_row(i, d["cid"])
 
     def _sign_plane_for_hamming(self) -> np.ndarray | None:
         if self.key_bits in (1, 2):
@@ -1849,19 +2460,21 @@ class ConformalRaBitQ:
         }
         if self.residual_format:
             meta["format"] = "exrabitq"
+            n_ent = self.n_entries
             if self.packed_sign is not None:
-                tensors["rabitq.packed_sign"] = np.ascontiguousarray(self.packed_sign)
+                tensors["rabitq.packed_sign"] = np.ascontiguousarray(self.packed_sign[:n_ent])
             if self.beta_f16 is not None:
-                tensors["rabitq.beta_f16"] = np.ascontiguousarray(self.beta_f16)
+                tensors["rabitq.beta_f16"] = np.ascontiguousarray(self.beta_f16[:n_ent])
             if self.f1b_f16 is not None:
-                tensors["rabitq.f1b_f16"] = np.ascontiguousarray(self.f1b_f16)
+                tensors["rabitq.f1b_f16"] = np.ascontiguousarray(self.f1b_f16[:n_ent])
             if self.key_bits == 4 and self.packed_ex3 is not None and self.f4b_f16 is not None:
-                tensors["rabitq.f4b_f16"] = np.ascontiguousarray(self.f4b_f16)
-                comp_ex3 = _zstd_compress_l1(self.packed_ex3) if (compress and self.n_entries >= 256) else None
+                ex3_view = self.packed_ex3[:n_ent]
+                tensors["rabitq.f4b_f16"] = np.ascontiguousarray(self.f4b_f16[:n_ent])
+                comp_ex3 = _zstd_compress_l1(ex3_view) if (compress and n_ent >= 256) else None
                 if comp_ex3 is not None:
                     tensors["rabitq.packed_ex3_zstd"] = np.frombuffer(comp_ex3, dtype=np.uint8).copy()
                 else:
-                    tensors["rabitq.packed_ex3"] = np.ascontiguousarray(self.packed_ex3)
+                    tensors["rabitq.packed_ex3"] = np.ascontiguousarray(ex3_view)
         else:
             if self.packed_sign is not None:
                 tensors["rabitq.packed_sign"] = np.ascontiguousarray(self.packed_sign)
@@ -1981,13 +2594,24 @@ class ConformalRaBitQ:
                 obj.n_entries = 0 if obj.packed_sign is None else int(obj.packed_sign.shape[0])
 
         if "rabitq.erased_mask" in tensors:
-            obj.erased_mask = tensors["rabitq.erased_mask"].astype(bool)
-            obj._n_erased = int(np.count_nonzero(obj.erased_mask))
+            er_arr = np.ascontiguousarray(tensors["rabitq.erased_mask"], dtype=bool)
+            obj._n_erased = int(np.count_nonzero(er_arr))
         else:
-            obj.erased_mask = np.zeros(obj.n_entries, dtype=bool)
+            er_arr = np.zeros(obj.n_entries, dtype=bool)
             obj._n_erased = 0
 
-        if not is_res:
+        if is_res:
+            assert obj.packed_sign is not None and obj.beta_f16 is not None and obj.f1b_f16 is not None
+            obj._adopt_residual_buffers(
+                obj.packed_sign,
+                obj.beta_f16,
+                obj.f1b_f16,
+                obj.packed_ex3,
+                obj.f4b_f16,
+                er_arr,
+            )
+        else:
+            obj.erased_mask = er_arr
             obj.rebuild_index()
 
         has_ivf_t = ("rabitq.ivf_centroids_f16" in tensors) or ("rabitq.ivf_doc_clusters" in tensors)

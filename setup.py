@@ -64,7 +64,11 @@ if not _DISABLE_ENV:
         Extension(
             "simeron_recall._fast_cpu",
             sources=["simeron_recall/_fast_cpu.c"],
-            depends=["simeron_recall/_fast_cpu_kernels.h"],
+            depends=[
+                "simeron_recall/_fast_cpu_kernels.h",
+                "simeron_recall/_fast_cpu_lexical.h",
+                "simeron_recall/_fast_cpu_build.h",
+            ],
             optional=True,
         )
     )

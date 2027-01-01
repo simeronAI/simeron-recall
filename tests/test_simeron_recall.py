@@ -1977,7 +1977,7 @@ def test_v100_lexical_dominance_and_rerank_pool() -> None:
     import simeron_recall
     from simeron_recall import RecallStore, fuse_dual_plane_scores, select_dual_plane_indices
 
-    assert simeron_recall.__version__ == "1.0.0"
+    assert simeron_recall.__version__ == "1.1.0"
 
     # 1. Generic multi-doc semantic query (high background lexical overlap): dom_boost MUST be identically 0.0
     n_c = 40

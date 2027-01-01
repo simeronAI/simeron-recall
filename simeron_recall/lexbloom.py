@@ -1,10 +1,12 @@
 """Zero-Plaintext Keyed 1-Bit Lexical Bloom Filter (`LexBloom`) with on-the-fly bitwise IDF."""
 from __future__ import annotations
 
+import array
 import hashlib
 import io
 import math
 import re
+import threading
 import unicodedata
 from typing import Any
 
@@ -61,6 +63,94 @@ _CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff
 _LAW_NUM_RE = re.compile(r"^(?:\d{3,5}/(?:19|20)\d{2}|(?:19|20)\d{2}/\d{2,5})$")
 _DATE_RE = re.compile(r"^\d{1,2}[/.]\d{1,2}[/.](?:19|20)\d{2}$")
 _MAX_INPUT_CHARS = 65536
+
+_BMP_LUT_LOCK = threading.Lock()
+_BMP_LUTS: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _build_bmp_luts() -> tuple[np.ndarray, np.ndarray]:
+    """Build interpreter-exact BMP folding (`uint16[65536]`) and char-flag (`uint8[65536]`) LUTs."""
+    w_match = re.compile(r"[^\W_]", re.UNICODE).match
+    s_match = re.compile(r"\s", re.UNICODE).match
+    d_match = re.compile(r"\d", re.UNICODE).match
+    norm = unicodedata.normalize
+    cat = unicodedata.category
+    comb = unicodedata.combining
+
+    fold_arr = array.array("H", [0]) * 65536
+    flags_ba = bytearray(65536)
+
+    for cp in range(65536):
+        if 0xD800 <= cp <= 0xDFFF:
+            fold_arr[cp] = 0xFFFF
+            continue
+        ch = chr(cp)
+        fl = 0
+        if w_match(ch) is not None:
+            fl |= 0x01
+        if s_match(ch) is not None:
+            fl |= 0x02
+        if ch.isdigit():
+            fl |= 0x04
+        if ch.isalpha():
+            fl |= 0x08
+        if d_match(ch) is not None:
+            fl |= 0x10
+        if (
+            (0x3040 <= cp <= 0x30FF)
+            or (0x3400 <= cp <= 0x4DBF)
+            or (0x4E00 <= cp <= 0x9FFF)
+            or (0xF900 <= cp <= 0xFAFF)
+        ):
+            fl |= 0x20
+        if 0x03B1 <= cp <= 0x03C9:
+            fl |= 0x40
+        if cp in (45, 47, 46, 95):
+            fl |= 0x80
+        flags_ba[cp] = fl
+
+        if cp < 128:
+            fold_arr[cp] = (cp + 32) if (65 <= cp <= 90) else cp
+        elif comb(ch) > 0 and cat(ch) != "Mn":
+            fold_arr[cp] = 0xFFFF
+        else:
+            nfd = norm("NFD", ch.lower())
+            f = "".join(c for c in nfd if cat(c) != "Mn").replace("ς", "σ")
+            lf = len(f)
+            if lf == 0:
+                fold_arr[cp] = 0xFFFE
+            elif lf == 1:
+                oc = ord(f)
+                fold_arr[cp] = oc if (oc < 0xFFFE and comb(f) == 0) else 0xFFFF
+            else:
+                fold_arr[cp] = 0xFFFF
+
+    fold_u16 = np.ascontiguousarray(np.frombuffer(fold_arr, dtype=np.uint16).copy(), dtype=np.uint16)
+    flags_u8 = np.ascontiguousarray(np.frombuffer(flags_ba, dtype=np.uint8).copy(), dtype=np.uint8)
+    return fold_u16, flags_u8
+
+
+def _get_bmp_luts() -> tuple[np.ndarray, np.ndarray]:
+    """Lazily build and cache interpreter-exact `(fold_u16, flags_u8)` BMP tables once per process."""
+    global _BMP_LUTS
+    cached = _BMP_LUTS
+    if cached is not None:
+        return cached
+    with _BMP_LUT_LOCK:
+        if _BMP_LUTS is None:
+            _BMP_LUTS = _build_bmp_luts()
+        return _BMP_LUTS
+
+
+def _resolve_batch_luts(texts: list[str] | Any) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Return cached BMP LUTs if already built or on first batch containing any non-ASCII text."""
+    cached = _BMP_LUTS
+    if cached is not None:
+        return cached
+    for txt in texts:
+        if not isinstance(txt, str) or not txt.isascii():
+            return _get_bmp_luts()
+    return None, None
 
 
 def fold_diacritics(text: str) -> str:
@@ -393,16 +483,44 @@ class ZeroPlaintextLexBloom:
             if s_idx < self._sample_t.shape[0]:
                 self._sample_t[s_idx].copy_(self._packed_t[idx])
 
+    def _encode_one_np_nocache(self, text: str) -> np.ndarray:
+        row = np.zeros(self.n_bytes, dtype=np.uint8)
+        for tok_s in extract_lex_tokens(text):
+            for b in _hash_token_k4(tok_s, self.n_bits, self.salt):
+                row[b >> 3] |= np.uint8(1 << (b & 7))
+        return row
+
     def add_batch(self, texts: list[str]) -> dict[str, Any]:
         if not texts:
             return {"n_entries": self.n_entries, "memory_mb": round(self.memory_bytes() / 1048576.0, 3)}
         N_new = len(texts)
-        arr = np.zeros((N_new, self.n_bytes), dtype=np.uint8)
-        for i, txt in enumerate(texts):
-            row = arr[i]
-            for tok_s in extract_lex_tokens(txt):
-                for b in self._bits_for_tok(tok_s):
-                    row[b >> 3] |= np.uint8(1 << (b & 7))
+        c_enc_fn = (
+            getattr(_simd_cpu, "lexbloom_encode_batch", None)
+            if getattr(_simd_cpu, "HAS_NATIVE_SIMD", False)
+            else None
+        )
+        if c_enc_fn is not None:
+            fold_u16, flags_u8 = _resolve_batch_luts(texts)
+            raw = c_enc_fn(
+                texts,
+                self.salt,
+                self.n_bits,
+                96,
+                fold_u16,
+                flags_u8,
+                self._encode_one_np_nocache,
+            )
+            if isinstance(raw, (bytes, bytearray, memoryview)):
+                arr = np.frombuffer(raw, dtype=np.uint8).copy().reshape(N_new, self.n_bytes)
+            else:
+                arr = np.ascontiguousarray(raw, dtype=np.uint8).reshape(N_new, self.n_bytes)
+        else:
+            arr = np.zeros((N_new, self.n_bytes), dtype=np.uint8)
+            for i, txt in enumerate(texts):
+                row = arr[i]
+                for tok_s in extract_lex_tokens(txt):
+                    for b in self._bits_for_tok(tok_s):
+                        row[b >> 3] |= np.uint8(1 << (b & 7))
         if self.n_entries == 0:
             self._packed_np = np.ascontiguousarray(arr)
             self.erased_mask = np.zeros(N_new, dtype=bool)

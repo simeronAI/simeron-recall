@@ -71,6 +71,8 @@ jobs:
               assert not any(n.endswith((".so", ".pyd", ".dll")) for n in names), "Found binary in sdist"
               assert any(n.endswith("_fast_cpu.c") for n in names), "Missing _fast_cpu.c"
               assert any(n.endswith("_fast_cpu_kernels.h") for n in names), "Missing _fast_cpu_kernels.h"
+              assert any(n.endswith("_fast_cpu_lexical.h") for n in names), "Missing _fast_cpu_lexical.h"
+              assert any(n.endswith("_fast_cpu_build.h") for n in names), "Missing _fast_cpu_build.h"
           print("SDIST_OK:", sdist.name, sdist.stat().st_size)
           PY
 
@@ -148,7 +150,7 @@ jobs:
           python -m pip install --upgrade twine
           twine check --strict wheelhouse/*.whl
           python - <<'PY'
-          import importlib.util, pathlib, tempfile, zipfile
+          import importlib.util, pathlib, struct, tempfile, zipfile
           wheels = sorted(pathlib.Path("wheelhouse").glob("*.whl"))
           assert len(wheels) == 4, f"Expected 4 wheels, got {[w.name for w in wheels]}"
           for w in wheels:
@@ -172,6 +174,47 @@ jobs:
               prev = mod.get_num_threads()
               assert mod.set_num_threads(2) == 2
               assert mod.set_num_threads(prev) == prev
+              for fn_name in (
+                  "kbm25_build_batch",
+                  "kbm25_tokenize_batch",
+                  "kbm25_compact_merge",
+                  "lexbloom_encode_batch",
+                  "normalize_rows_f32",
+                  "exrabitq_residual_quantize_batch",
+                  "argmax_rows_f32",
+                  "kmeans_argmax_scatter",
+                  "fastscan_build_ivf_csr",
+              ):
+                  assert hasattr(mod, fn_name), f"Missing C99 export {fn_name} in {cp312.name}"
+              th_b, to_b, df_b, po_b, dl_b, td = mod.kbm25_build_batch(
+                  ["Simeron Recall smoke test VX-90482-Q", "second test document"],
+                  b"wheel-smoke-salt",
+                  1.2,
+                  0.75,
+                  4096,
+                  None,
+                  None,
+                  None,
+              )
+              assert td > 0 and len(th_b) > 0 and len(po_b) > 0
+              x_b = struct.pack("<16f", *([1.0] * 8 + [2.0] * 8))
+              u_b, z_b, sum_b = mod.normalize_rows_f32(x_b, 2, 8, 1)
+              assert len(u_b) == 64 and z_b == b"\x00\x00" and len(sum_b) == 64
+              sb, eb, bb, f1b, f4b = mod.exrabitq_residual_quantize_batch(
+                  u_b, u_b[:32], struct.pack("<2H", 0, 0), 2, 8, 1, 4, 1
+              )
+              assert len(sb) == 2 and len(eb) == 6 and len(bb) == 4 and len(f1b) == 4 and len(f4b) == 4
+              sims_b = struct.pack("<4f", 0.1, 0.9, 0.8, 0.2)
+              am_a, am_s = mod.argmax_rows_f32(sims_b, 2, 2, b"\x00\x00")
+              assert struct.unpack("<2H", am_a) == (1, 0) and len(am_s) == 8
+              sums_rw = bytearray(2 * 8 * 4)
+              cnts_rw = bytearray(2 * 8)
+              km_a, km_s = mod.kmeans_argmax_scatter(sims_b, u_b, sums_rw, cnts_rw, 2, 2, 8)
+              assert struct.unpack("<2H", km_a) == (1, 0) and struct.unpack("<2q", cnts_rw) == (1, 1) and len(km_s) == 8
+              off_b, bs_b, dids_b, ib_b, if1_b, d2p_b, fs_b = mod.fastscan_build_ivf_csr(
+                  sb, bb, f1b, km_a, 2, 1, 2
+              )
+              assert struct.unpack("<3q", off_b) == (0, 1, 2) and len(dids_b) == 8 and len(fs_b) == 64
               print("NATIVE_EXT_LIVE_OK:", cp312.name, "backend=", backend, "threads=", prev)
           PY
 

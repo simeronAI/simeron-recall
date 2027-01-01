@@ -15,6 +15,7 @@ Self-Reranking inside `.srm` v2 zero-pickle `safetensors` archives:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import io
 import os
@@ -25,6 +26,7 @@ from typing import Any
 
 import numpy as np
 
+from ._simd_cpu import get_num_threads
 from .serialization import SRMSecurityError
 
 try:
@@ -257,7 +259,14 @@ class EncryptedZstdVault:
         except Exception as exc:
             raise SRMSecurityError(f"Failed to decompress vault bucket ({self.codec}): {exc}") from exc
 
-    def _seal_bucket(self, bucket_id: int, slots: list[str | None], version: int) -> bytes:
+    def _seal_bucket(
+        self,
+        bucket_id: int,
+        slots: list[str | None],
+        version: int,
+        *,
+        nonce: bytes | None = None,
+    ) -> bytes:
         if version < 0 or version >= (1 << 64):
             raise SRMSecurityError(f"Vault bucket {bucket_id} version counter overflow: {version}")
         framed = _pack_bucket_slots(slots)
@@ -265,10 +274,10 @@ class EncryptedZstdVault:
         cipher = self._cipher_for_bucket(bucket_id)
         if cipher is None:
             return comp
-        nonce = os.urandom(_NONCE_LEN)
+        use_nonce = nonce if nonce is not None else os.urandom(_NONCE_LEN)
         aad = _AAD_PREFIX + struct.pack("<QQ", bucket_id, version)
-        ct = cipher.encrypt(nonce, comp, associated_data=aad)
-        return nonce + ct
+        ct = cipher.encrypt(use_nonce, comp, associated_data=aad)
+        return use_nonce + ct
 
     def _open_bucket_raw(self, bucket_id: int) -> tuple[bytes, int | None]:
         blob = self.buckets[bucket_id]
@@ -313,7 +322,11 @@ class EncryptedZstdVault:
         self.versions[bucket_id] = new_ver
 
     def add_batch(self, texts: list[str]) -> None:
-        """Append `texts` into fixed-size compressed (and optionally AES-256-GCM encrypted) buckets."""
+        """Append `texts` into fixed-size compressed (and optionally AES-256-GCM encrypted) buckets.
+
+        Parallelizes across up to `min(get_num_threads(), 16)` worker threads in 8-bucket chunks
+        when appending `>= 8` new buckets, keeping exact `zstd_level` parity and 0% disk bloat.
+        """
         if not texts:
             return
         bs = self.block_size
@@ -329,16 +342,45 @@ class EncryptedZstdVault:
             self.n_records += take
             pos += take
 
-        # Pack full / final new buckets directly
-        while pos < len(texts):
-            chunk = list(texts[pos : pos + bs])
-            bid = len(self.buckets)
-            blob = self._seal_bucket(bid, chunk, version=1)
-            self.buckets.append(blob)
-            self.versions.append(1)
-            self._total_blob_bytes += len(blob)
-            self.n_records += len(chunk)
-            pos += len(chunk)
+        rem_n = len(texts) - pos
+        if rem_n <= 0:
+            return
+
+        base_bid = len(self.buckets)
+        n_new_buckets = (rem_n + bs - 1) // bs
+        workers = min(max(1, int(get_num_threads())), 16)
+        encrypted = self._aead_key is not None
+
+        def _seal_range(b_range: range) -> list[bytes]:
+            cnt = len(b_range)
+            nonces = os.urandom(_NONCE_LEN * cnt) if encrypted else b""
+            out_blobs: list[bytes] = []
+            for k, idx in enumerate(b_range):
+                t0 = pos + idx * bs
+                chunk = list(texts[t0 : t0 + bs])
+                bid = base_bid + idx
+                n_k = nonces[k * _NONCE_LEN : (k + 1) * _NONCE_LEN] if nonces else None
+                out_blobs.append(self._seal_bucket(bid, chunk, version=1, nonce=n_k))
+            return out_blobs
+
+        if n_new_buckets >= 8 and workers > 1:
+            chunk_sz = 8
+            ranges = [range(i, min(i + chunk_sz, n_new_buckets)) for i in range(0, n_new_buckets, chunk_sz)]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(ranges))) as pool:
+                chunk_results = list(pool.map(_seal_range, ranges))
+            for blobs in chunk_results:
+                self.buckets.extend(blobs)
+                for b in blobs:
+                    self._total_blob_bytes += len(b)
+            self.versions.extend([1] * n_new_buckets)
+            self.n_records += rem_n
+        else:
+            blobs = _seal_range(range(n_new_buckets))
+            self.buckets.extend(blobs)
+            self.versions.extend([1] * n_new_buckets)
+            for b in blobs:
+                self._total_blob_bytes += len(b)
+            self.n_records += rem_n
 
     def get(self, record_id: int) -> str | None:
         rid = int(record_id)
@@ -409,13 +451,21 @@ class EncryptedZstdVault:
 
     def export_tensors(self) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         n_b = len(self.buckets)
-        offsets = np.zeros(n_b + 1, dtype=np.int64)
+        offsets = np.empty(n_b + 1, dtype=np.int64)
+        offsets[0] = 0
         cur = 0
         for i, b in enumerate(self.buckets):
             cur += len(b)
             offsets[i + 1] = cur
         if cur > 0:
-            blob = np.frombuffer(b"".join(self.buckets), dtype=np.uint8).copy()
+            blob = np.empty(cur, dtype=np.uint8)
+            mv = memoryview(blob)
+            pos = 0
+            for b in self.buckets:
+                ln = len(b)
+                if ln:
+                    mv[pos : pos + ln] = b
+                    pos += ln
         else:
             blob = np.zeros(0, dtype=np.uint8)
         versions = np.array(self.versions, dtype=np.uint64)
