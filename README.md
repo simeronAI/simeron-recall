@@ -15,7 +15,7 @@
   <a href="https://huggingface.co/spaces/SimeronAI/simeron-recall-demo">Demo</a> |
   <a href="https://arxiv.org/abs/2612.48768">Paper</a>
   <br>
-  <b>Version</b>: 1.2.0 | <b>License</b>: Apache-2.0 | <b>Python</b>: &gt;=3.10
+  <b>Version</b>: 1.2.1 | <b>License</b>: Apache-2.0 | <b>Python</b>: &gt;=3.10
 </p>
 
 **Simeron Recall stores an AI app's searchable memory in one encrypted file and recalls it with SOTA accuracy.**

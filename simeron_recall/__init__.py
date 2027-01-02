@@ -38,4 +38,4 @@ __all__ = [
     "chunk_text",
     "chunk_documents",
 ]
-__version__ = "1.2.0"
+__version__ = "1.2.1"

@@ -2654,7 +2654,7 @@ class RecallMemory:
             tensors["tombstones"] = np.array(sorted(self.tombstones), dtype=np.int64)
 
         header_meta: dict[str, Any] = {
-            "version": "1.2.0",
+            "version": "1.2.1",
             "backend": self.backend,
             "mode": self.mode,
             "two_tier": self.two_tier,

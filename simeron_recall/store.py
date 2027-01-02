@@ -1434,7 +1434,7 @@ class RecallStore:
         ep_val = int(self._snapshot_epoch if snapshot_epoch_override is None else snapshot_epoch_override)
         wal_anchor_val = self._wal_anchor if wal_anchor_override is None else wal_anchor_override
         meta: dict[str, Any] = {
-            "version": "1.2.0",
+            "version": "1.2.1",
             "snapshot_epoch": ep_val,
             "backend": "zstd",
             "mode": self.mode,
