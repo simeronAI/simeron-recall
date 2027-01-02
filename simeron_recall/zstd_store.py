@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 
 from ._simd_cpu import get_num_threads
-from .serialization import SRMSecurityError
+from .serialization import MAX_ZSTD_WINDOW_BYTES, SRMSecurityError, validate_zstd_frames
 
 try:
     import zstandard as _zstd
@@ -190,14 +190,19 @@ class EncryptedZstdVault:
     def _get_cctx(self):
         cctx = getattr(self._zstd_tls, "cctx", None)
         if cctx is None:
-            cctx = _zstd.ZstdCompressor(level=self.zstd_level)
+            if self.zstd_level >= 20 and hasattr(_zstd, "ZstdCompressionParameters"):
+                # Cap window_log at 25 (32 MiB == MAX_ZSTD_WINDOW_BYTES) so level 20-22 stays readable
+                cparams = _zstd.ZstdCompressionParameters.from_level(self.zstd_level, window_log=25)
+                cctx = _zstd.ZstdCompressor(compression_params=cparams)
+            else:
+                cctx = _zstd.ZstdCompressor(level=self.zstd_level)
             self._zstd_tls.cctx = cctx
         return cctx
 
     def _get_dctx(self):
         dctx = getattr(self._zstd_tls, "dctx", None)
         if dctx is None:
-            dctx = _zstd.ZstdDecompressor()
+            dctx = _zstd.ZstdDecompressor(max_window_size=MAX_ZSTD_WINDOW_BYTES)
             self._zstd_tls.dctx = dctx
         return dctx
 
@@ -225,17 +230,15 @@ class EncryptedZstdVault:
     def _decompress(self, data: bytes) -> bytes:
         try:
             if self.codec == "zstd":
+                validate_zstd_frames(
+                    data,
+                    _MAX_BUCKET_BYTES,
+                    "zstd vault bucket",
+                    max_frames=16,
+                    max_window_bytes=MAX_ZSTD_WINDOW_BYTES,
+                    exact_size=False,
+                )
                 dctx = self._get_dctx()
-                try:
-                    fp = _zstd.get_frame_parameters(data)
-                except Exception as exc:
-                    raise SRMSecurityError(f"Failed to parse zstd vault frame header: {exc}") from exc
-                unknown_sz = getattr(_zstd, "CONTENTSIZE_UNKNOWN", 0xFFFFFFFFFFFFFFFF)
-                error_sz = getattr(_zstd, "CONTENTSIZE_ERROR", 0xFFFFFFFFFFFFFFFE)
-                if fp.content_size == error_sz:
-                    raise SRMSecurityError("Corrupted zstd vault frame content size.")
-                if fp.content_size != unknown_sz and int(fp.content_size) > _MAX_BUCKET_BYTES:
-                    raise SRMSecurityError(f"Vault bucket exceeds {_MAX_BUCKET_BYTES} byte safety limit.")
                 chunks: list[bytes] = []
                 total = 0
                 limit = _MAX_BUCKET_BYTES + 1

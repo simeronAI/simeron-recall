@@ -9,6 +9,7 @@ v0.7.0 hardened:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import io
 import math
 import os
@@ -31,7 +32,7 @@ from .ivf import (
 )
 from .kernels import rabitq4_asymmetric_scan
 from .math_ops import apply_abtt_norm, best_cuda_low_dtype
-from .serialization import SRMSecurityError
+from .serialization import MAX_ZSTD_WINDOW_BYTES, SRMSecurityError, validate_zstd_frames
 
 try:
     import zstandard as _zstd
@@ -42,10 +43,66 @@ except ImportError:  # pragma: no cover
     _HAS_ZSTD = False
 
 _MAX_RABITQ_ZSTD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB sanity bound
+_MAX_ZSTD_WINDOW_BYTES = MAX_ZSTD_WINDOW_BYTES  # 32 MiB cap (shared across all Zstd loaders)
+_EX3_CHUNK_MIN_BYTES = 4 * 1024 * 1024
+_MAX_EX3_CHUNKS = 256
 
 WAL_VEC_CODEC_EXRABITQ_4B: int = 1
 WAL_VEC_CODEC_EXRABITQ_1B: int = 2
 WAL_VEC_CODEC_LEGACY_RABITQ: int = 3
+
+
+def _build_haar_rotation(d_key: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministically build bit-exact Haar orthogonal `(Q_np, Q_T_np)` (`torch.linalg.qr` releases GIL)."""
+    g = torch.Generator(device="cpu").manual_seed(int(seed) & 0x7FFFFFFFFFFFFFFF)
+    A = torch.randn((int(d_key), int(d_key)), generator=g, dtype=torch.float64)
+    Q, R = torch.linalg.qr(A)
+    Q = Q * torch.sign(torch.diag(R)).unsqueeze(0)
+    Q_np = np.ascontiguousarray(Q.float().numpy(), dtype=np.float32)
+    Q_T_np = np.ascontiguousarray(Q_np.T, dtype=np.float32)
+    return Q_np, Q_T_np
+
+
+_validate_zstd_frames = validate_zstd_frames
+
+
+def _validate_ex3_chunk_meta(
+    chunk_rows: Any,
+    chunk_bytes: Any,
+    *,
+    n_ent: int,
+    row_bytes: int,
+    compressed_nbytes: int,
+    label: str = "rabitq.packed_ex3_zstd",
+) -> tuple[list[int], list[int]] | None:
+    """Strict fail-closed validator for optional chunked `packed_ex3_zstd` metadata."""
+    if (chunk_rows is None) != (chunk_bytes is None):
+        raise SRMSecurityError(f"Inconsistent chunk metadata for {label}: both ex3_chunk_rows and ex3_chunk_bytes are required.")
+    if chunk_rows is None:
+        return None
+    if (
+        not isinstance(chunk_rows, list)
+        or not isinstance(chunk_bytes, list)
+        or len(chunk_rows) == 0
+        or len(chunk_rows) != len(chunk_bytes)
+        or len(chunk_rows) > _MAX_EX3_CHUNKS
+        or row_bytes <= 0
+    ):
+        raise SRMSecurityError(f"Invalid chunked zstd metadata for {label}.")
+    c_rows: list[int] = []
+    c_bytes: list[int] = []
+    for rv, bv in zip(chunk_rows, chunk_bytes):
+        if isinstance(rv, bool) or not isinstance(rv, int) or rv <= 0:
+            raise SRMSecurityError(f"Invalid chunk row count {rv!r} for {label}.")
+        if isinstance(bv, bool) or not isinstance(bv, int) or bv <= 0:
+            raise SRMSecurityError(f"Invalid chunk byte length {bv!r} for {label}.")
+        c_rows.append(rv)
+        c_bytes.append(bv)
+    if sum(c_rows) != n_ent:
+        raise SRMSecurityError(f"Chunked zstd row sum mismatch for {label}: {sum(c_rows)} != {n_ent}.")
+    if sum(c_bytes) != compressed_nbytes:
+        raise SRMSecurityError(f"Chunked zstd byte sum mismatch for {label}: {sum(c_bytes)} != {compressed_nbytes}.")
+    return c_rows, c_bytes
 
 
 def _zstd_compress_l1(arr: np.ndarray) -> bytes | None:
@@ -67,48 +124,225 @@ def _zstd_compress_l1(arr: np.ndarray) -> bytes | None:
     return comp if len(comp) < nbytes else None
 
 
-def _zstd_decompress_exact(raw_u8: np.ndarray, expected_bytes: int, label: str) -> bytes:
+def _zstd_compress_l1_chunked(
+    arr: np.ndarray,
+) -> tuple[bytes | None, list[int] | None, list[int] | None]:
+    """Compress 2D uint8 array as parallel multi-frame Zstd when >= 4 MiB (100% standard multi-frame stream)."""
+    if not _HAS_ZSTD:
+        return None, None, None
+    c_arr = np.ascontiguousarray(arr, dtype=np.uint8)
+    nbytes = int(c_arr.nbytes)
+    if nbytes == 0:
+        return None, None, None
+    threads = min(8, max(1, int(_simd_cpu.get_num_threads())))
+    if c_arr.ndim == 2 and nbytes >= _EX3_CHUNK_MIN_BYTES and threads > 1 and c_arr.shape[0] >= threads:
+        n_rows = int(c_arr.shape[0])
+        n_chunks = min(8, threads, n_rows)
+        rows_per = (n_rows + n_chunks - 1) // n_chunks
+        slices: list[tuple[int, int]] = []
+        for i in range(n_chunks):
+            s = i * rows_per
+            e = min(n_rows, (i + 1) * rows_per)
+            if s < e:
+                slices.append((s, e))
+
+        def _comp_chunk(se: tuple[int, int]) -> bytes:
+            s, e = se
+            return _zstd.ZstdCompressor(level=1).compress(memoryview(c_arr[s:e]).cast("B"))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(slices)) as pool:
+            parts = list(pool.map(_comp_chunk, slices))
+        total_comp = sum(len(p) for p in parts)
+        if total_comp >= nbytes:
+            return None, None, None
+        chunk_rows = [e - s for s, e in slices]
+        chunk_bytes = [len(p) for p in parts]
+        return b"".join(parts), chunk_rows, chunk_bytes
+
+    comp = _zstd_compress_l1(c_arr)
+    return comp, None, None
+
+
+def _zstd_decompress_into_mv(
+    src_mv: memoryview,
+    dst_mv: memoryview,
+    expected_bytes: int,
+    label: str,
+    *,
+    read_across_frames: bool,
+    prevalidated: bool = False,
+) -> None:
+    if not prevalidated:
+        _validate_zstd_frames(
+            src_mv,
+            expected_bytes,
+            label,
+            max_frames=(_MAX_EX3_CHUNKS if read_across_frames else 1),
+        )
+    if len(src_mv) == 0:
+        return
+    dctx = _zstd.ZstdDecompressor(max_window_size=_MAX_ZSTD_WINDOW_BYTES)
+    total = 0
+    try:
+        with dctx.stream_reader(src_mv, read_across_frames=read_across_frames) as reader:
+            while total < expected_bytes:
+                n = reader.readinto(dst_mv[total:expected_bytes])
+                if not n:
+                    break
+                total += n
+            if total == expected_bytes:
+                extra = reader.read(1)
+                if extra:
+                    raise SRMSecurityError(
+                        f"{label} exceeded expected {expected_bytes} bytes (zip-bomb blocked)."
+                    )
+    except SRMSecurityError:
+        raise
+    except Exception as exc:
+        raise SRMSecurityError(f"Failed to decompress {label}: {exc}") from exc
+    if total != expected_bytes:
+        raise SRMSecurityError(f"{label} length mismatch: got {total}, expected {expected_bytes}.")
+
+
+def _zstd_decompress_into_array(
+    raw_u8: np.ndarray,
+    dst_u8: np.ndarray,
+    expected_bytes: int,
+    label: str,
+    *,
+    chunk_rows: Any = None,
+    chunk_bytes: Any = None,
+    row_bytes: int = 0,
+    prevalidated_jobs: list[tuple[int, int, int, int]] | None = None,
+    prevalidated_single: bool = False,
+) -> None:
+    """Zero-copy Zstd decompression directly into `dst_u8` (supports parallel chunked multi-frame streams)."""
     if not _HAS_ZSTD:
         raise ImportError(
             f"Loading zstd-compressed {label} requires `zstandard>=0.22.0`. Install with `pip install zstandard`."
         )
     if expected_bytes < 0 or expected_bytes > _MAX_RABITQ_ZSTD_BYTES:
         raise SRMSecurityError(f"Invalid expected_bytes={expected_bytes} for {label}")
-    raw = np.ascontiguousarray(raw_u8, dtype=np.uint8).tobytes()
-    if not raw:
-        if expected_bytes == 0:
-            return b""
-        raise SRMSecurityError(f"Empty zstd payload for non-empty {label}")
-    try:
-        fp = _zstd.get_frame_parameters(raw)
-    except Exception as exc:
-        raise SRMSecurityError(f"Corrupted zstd frame header in {label}: {exc}") from exc
-    unknown_sz = getattr(_zstd, "CONTENTSIZE_UNKNOWN", 0xFFFFFFFFFFFFFFFF)
-    error_sz = getattr(_zstd, "CONTENTSIZE_ERROR", 0xFFFFFFFFFFFFFFFE)
-    if fp.content_size == error_sz:
-        raise SRMSecurityError(f"Corrupted zstd frame content size in {label}.")
-    if fp.content_size != unknown_sz and int(fp.content_size) > expected_bytes:
-        raise SRMSecurityError(
-            f"{label} zstd frame claims {fp.content_size} bytes > expected {expected_bytes} (zip-bomb blocked)."
+    if not (isinstance(dst_u8, np.ndarray) and dst_u8.flags.c_contiguous and dst_u8.flags.writeable):
+        raise SRMSecurityError(f"Destination array for {label} must be a writeable C-contiguous ndarray.")
+    c_raw = np.ascontiguousarray(raw_u8, dtype=np.uint8)
+    src_mv = memoryview(c_raw.reshape(-1)).cast("B")
+    dst_mv = memoryview(dst_u8.reshape(-1)).cast("B")
+    if len(dst_mv) < expected_bytes:
+        raise SRMSecurityError(f"Destination buffer too small for {label}: {len(dst_mv)} < {expected_bytes}")
+
+    jobs = prevalidated_jobs
+    if jobs is None and (chunk_rows is not None or chunk_bytes is not None):
+        if row_bytes <= 0 or (expected_bytes % row_bytes) != 0:
+            raise SRMSecurityError(f"Invalid row_bytes={row_bytes} for chunked {label}.")
+        validated = _validate_ex3_chunk_meta(
+            chunk_rows,
+            chunk_bytes,
+            n_ent=expected_bytes // row_bytes,
+            row_bytes=row_bytes,
+            compressed_nbytes=len(src_mv),
+            label=label,
         )
-    dctx = _zstd.ZstdDecompressor()
+        assert validated is not None
+        c_rows, c_bytes = validated
+        jobs = []
+        s_off = 0
+        d_off = 0
+        for rv, bv in zip(c_rows, c_bytes):
+            d_len = rv * row_bytes
+            _validate_zstd_frames(src_mv[s_off : s_off + bv], d_len, label, max_frames=1)
+            jobs.append((s_off, s_off + bv, d_off, d_off + d_len))
+            s_off += bv
+            d_off += d_len
+
+    if jobs is not None:
+        def _decomp_job(job: tuple[int, int, int, int]) -> None:
+            cs, ce, ds, de = job
+            _zstd_decompress_into_mv(
+                src_mv[cs:ce],
+                dst_mv[ds:de],
+                de - ds,
+                label,
+                read_across_frames=False,
+                prevalidated=True,
+            )
+
+        workers = min(8, len(jobs), max(1, int(_simd_cpu.get_num_threads())))
+        if workers > 1 and len(jobs) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_decomp_job, jobs))
+        else:
+            for job in jobs:
+                _decomp_job(job)
+        return
+
+    _zstd_decompress_into_mv(
+        src_mv,
+        dst_mv[:expected_bytes],
+        expected_bytes,
+        label,
+        read_across_frames=True,
+        prevalidated=prevalidated_single,
+    )
+
+
+def _zstd_decompress_exact(raw_u8: np.ndarray, expected_bytes: int, label: str) -> bytes:
+    """Validate Zstd frames BEFORE allocating output memory (zero multi-GiB pre-allocation DoS)."""
+    if not _HAS_ZSTD:
+        raise ImportError(
+            f"Loading zstd-compressed {label} requires `zstandard>=0.22.0`. Install with `pip install zstandard`."
+        )
+    if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, (int, np.integer)):
+        raise SRMSecurityError(f"Invalid expected_bytes type for {label}: {expected_bytes!r}")
+    exp = int(expected_bytes)
+    if exp < 0 or exp > _MAX_RABITQ_ZSTD_BYTES:
+        raise SRMSecurityError(f"Invalid expected_bytes={exp} for {label}")
+    c_raw = np.ascontiguousarray(raw_u8, dtype=np.uint8)
+    src_mv = memoryview(c_raw.reshape(-1)).cast("B")
+    known_sum, all_known = _validate_zstd_frames(src_mv, exp, label, max_frames=_MAX_EX3_CHUNKS)
+    if exp == 0:
+        return b""
+    dctx = _zstd.ZstdDecompressor(max_window_size=_MAX_ZSTD_WINDOW_BYTES)
+    if all_known and known_sum == exp and exp <= max(1_048_576, len(src_mv) * 256):
+        out = bytearray(exp)
+        mv = memoryview(out)
+        total = 0
+        try:
+            with dctx.stream_reader(src_mv, read_across_frames=True) as reader:
+                while total < exp:
+                    n = reader.readinto(mv[total:exp])
+                    if not n:
+                        break
+                    total += n
+                if total == exp and reader.read(1):
+                    raise SRMSecurityError(f"{label} exceeded expected {exp} bytes (zip-bomb blocked).")
+        except SRMSecurityError:
+            raise
+        except Exception as exc:
+            raise SRMSecurityError(f"Failed to decompress {label}: {exc}") from exc
+        if total != exp:
+            raise SRMSecurityError(f"{label} length mismatch: got {total}, expected {exp}.")
+        return bytes(out)
+
     chunks: list[bytes] = []
     total = 0
-    limit = expected_bytes + 1
+    limit = exp + 1
     try:
-        with dctx.stream_reader(io.BytesIO(raw), read_across_frames=True) as reader:
+        with dctx.stream_reader(src_mv, read_across_frames=True) as reader:
             while total < limit:
-                ch = reader.read(min(131072, limit - total))
+                ch = reader.read(min(65536, limit - total))
                 if not ch:
                     break
                 chunks.append(ch)
                 total += len(ch)
+    except SRMSecurityError:
+        raise
     except Exception as exc:
         raise SRMSecurityError(f"Failed to decompress {label}: {exc}") from exc
-    if total > expected_bytes:
-        raise SRMSecurityError(f"{label} exceeded expected {expected_bytes} bytes (zip-bomb blocked).")
-    if total != expected_bytes:
-        raise SRMSecurityError(f"{label} length mismatch: got {total}, expected {expected_bytes}.")
+    if total > exp:
+        raise SRMSecurityError(f"{label} exceeded expected {exp} bytes (zip-bomb blocked).")
+    if total != exp:
+        raise SRMSecurityError(f"{label} length mismatch: got {total}, expected {exp}.")
     return b"".join(chunks)
 
 # On macOS (especially Apple Silicon), PyTorch and faiss-cpu wheels bundle conflicting libomp.dylib
@@ -151,6 +385,8 @@ class ConformalRaBitQ:
         ivf_nprobe: int | None = None,
         ivf_min_docs: int = DEFAULT_IVF_MIN_DOCS,
         residual: bool = False,
+        _precomputed_Q: tuple[np.ndarray, np.ndarray] | None = None,
+        _defer_Q: bool = False,
     ):
         assert key_bits in (1, 2, 4)
         assert int(d_key) > 0 and int(d_key) % 8 == 0, f"d_key must be a positive multiple of 8, got {d_key}"
@@ -168,12 +404,13 @@ class ConformalRaBitQ:
         self.lim4 = _Q4_CLIP_SIGMA / self.sqrt_d
         self.residual_format: bool = bool(residual and self.key_bits in (1, 4))
 
-        g = torch.Generator(device="cpu").manual_seed(self.seed & 0x7FFFFFFFFFFFFFFF)
-        A = torch.randn((d_key, d_key), generator=g, dtype=torch.float64)
-        Q, R = torch.linalg.qr(A)
-        Q = Q * torch.sign(torch.diag(R)).unsqueeze(0)
-        self.Q_np = np.ascontiguousarray(Q.float().numpy(), dtype=np.float32)
-        self._Q_T_np = np.ascontiguousarray(self.Q_np.T, dtype=np.float32)
+        if _precomputed_Q is not None:
+            self.Q_np, self._Q_T_np = _precomputed_Q
+        elif _defer_Q:
+            self.Q_np = None  # type: ignore[assignment]
+            self._Q_T_np = None  # type: ignore[assignment]
+        else:
+            self.Q_np, self._Q_T_np = _build_haar_rotation(self.d_key, self.seed)
         self._sync_abtt_cache()
 
         self.packed_sign: np.ndarray | None = None
@@ -283,10 +520,13 @@ class ConformalRaBitQ:
         ex3: np.ndarray | None,
         f4b: np.ndarray | None,
         erased: np.ndarray,
+        *,
+        n_entries: int | None = None,
     ) -> None:
-        """Adopt exact-sized contiguous arrays as backing buffers and sync views."""
-        n = int(sign.shape[0])
-        self._buf_cap = n
+        """Adopt contiguous arrays (optionally pre-sized beyond `n_entries`) as backing buffers and sync views."""
+        cap = int(sign.shape[0])
+        n = cap if n_entries is None else int(n_entries)
+        self._buf_cap = cap
         self._packed_sign_buf = np.ascontiguousarray(sign, dtype=np.uint8)
         self._beta_f16_buf = np.ascontiguousarray(beta, dtype=np.float16)
         self._f1b_f16_buf = np.ascontiguousarray(f1b, dtype=np.float16)
@@ -327,7 +567,8 @@ class ConformalRaBitQ:
             return
 
         cur_cap = self._buf_cap if synced else old_n
-        new_cap = req if exact else max(64, req, cur_cap * 2)
+        growth_cap = cur_cap + max(16_384, cur_cap // 8) if cur_cap >= 65_536 else cur_cap * 2
+        new_cap = req if exact else max(64, req, growth_cap)
 
         new_ps = np.empty((new_cap, rb), dtype=np.uint8)
         new_b = np.empty(new_cap, dtype=np.float16)
@@ -913,9 +1154,10 @@ class ConformalRaBitQ:
     def _should_auto_build_ivf(self) -> bool:
         if self.ivf_nlist == 0:
             return False
+        n_act = self.n_entries - self._n_erased
         if self.ivf_nlist is not None and self.ivf_nlist > 0:
-            return self.n_entries >= max(16, self.ivf_nlist)
-        return self.device.type == "cpu" and self.n_entries >= self.ivf_min_docs
+            return n_act >= max(16, self.ivf_nlist)
+        return self.device.type == "cpu" and n_act >= self.ivf_min_docs
 
     def build_ivf(
         self,
@@ -1435,25 +1677,47 @@ class ConformalRaBitQ:
                 f"Residual WAL row references dead/zeroed cluster cid={cid}"
             )
 
-    def append_quantized_wal_batch(self, vec_codec: int, blobs: list[bytes] | bytes) -> None:
+    def append_quantized_wal_batch(
+        self,
+        vec_codec: int,
+        blobs: list[bytes] | bytes,
+        *,
+        expected_count: int | None = None,
+        allow_erased: bool = True,
+    ) -> None:
         """Append pre-quantized WAL blobs bit-exactly with ZERO embedder calls and ZERO re-clustering."""
         if isinstance(blobs, (bytes, bytearray, memoryview)):
             raw_all = bytes(blobs)
             if not raw_all:
+                if expected_count is not None and int(expected_count) != 0:
+                    raise ValueError(f"Empty WAL payload for expected_count={expected_count}")
                 return
             exp_sz = self._expected_wal_blob_size(int(vec_codec))
             if (len(raw_all) % exp_sz) != 0:
                 raise ValueError(
                     f"Concatenated WAL payload length {len(raw_all)} not divisible by row size {exp_sz} for codec {vec_codec}"
                 )
+            n_rows = len(raw_all) // exp_sz
+            if expected_count is not None and n_rows != int(expected_count):
+                raise ValueError(
+                    f"Concatenated WAL payload row count {n_rows} != expected_count {expected_count} for codec {vec_codec}"
+                )
             blob_list: list[bytes] = [raw_all[i : i + exp_sz] for i in range(0, len(raw_all), exp_sz)]
         else:
             blob_list = list(blobs)
+            if expected_count is not None and len(blob_list) != int(expected_count):
+                raise ValueError(
+                    f"WAL blob list length {len(blob_list)} != expected_count {expected_count}"
+                )
         m = len(blob_list)
         if m == 0:
             return
         # Validate and decode ALL blobs before mutating any state (atomic fail-closed replay)
         decoded = [self._decode_wal_blob(vec_codec, b) for b in blob_list]
+        if not allow_erased:
+            for d in decoded:
+                if d["erased"]:
+                    raise ValueError("Erased flag (flags & 1) is not permitted in WAL ADD/UPDATE blobs.")
         if self.residual_format:
             for d in decoded:
                 self._validate_residual_wal_row(d)
@@ -1569,12 +1833,14 @@ class ConformalRaBitQ:
             )
 
     @torch.no_grad()
-    def update_row_wal(self, rid: int, vec_codec: int, blob: bytes) -> None:
+    def update_row_wal(self, rid: int, vec_codec: int, blob: bytes, *, allow_erased: bool = True) -> None:
         """Overwrite row `rid` from a pre-quantized WAL blob bit-exactly with ZERO embedder calls."""
         i = int(rid)
         if i < 0 or i >= self.n_entries:
             raise IndexError(f"RaBitQ record_id {i} out of range [0, {self.n_entries})")
         d = self._decode_wal_blob(vec_codec, blob)
+        if (not allow_erased) and d["erased"]:
+            raise ValueError("Erased flag (flags & 1) is not permitted in WAL ADD/UPDATE blobs.")
         if self.residual_format:
             self._validate_residual_wal_row(d)
         if d["erased"]:
@@ -2470,9 +2736,15 @@ class ConformalRaBitQ:
             if self.key_bits == 4 and self.packed_ex3 is not None and self.f4b_f16 is not None:
                 ex3_view = self.packed_ex3[:n_ent]
                 tensors["rabitq.f4b_f16"] = np.ascontiguousarray(self.f4b_f16[:n_ent])
-                comp_ex3 = _zstd_compress_l1(ex3_view) if (compress and n_ent >= 256) else None
+                if compress and n_ent >= 256:
+                    comp_ex3, c_rows, c_bytes = _zstd_compress_l1_chunked(ex3_view)
+                else:
+                    comp_ex3, c_rows, c_bytes = None, None, None
                 if comp_ex3 is not None:
                     tensors["rabitq.packed_ex3_zstd"] = np.frombuffer(comp_ex3, dtype=np.uint8).copy()
+                    if c_rows is not None and c_bytes is not None:
+                        meta["ex3_chunk_rows"] = c_rows
+                        meta["ex3_chunk_bytes"] = c_bytes
                 else:
                     tensors["rabitq.packed_ex3"] = np.ascontiguousarray(ex3_view)
         else:
@@ -2501,6 +2773,11 @@ class ConformalRaBitQ:
         meta: dict[str, Any],
         device: str = "cpu",
         seed_override: int | None = None,
+        *,
+        Q_future: concurrent.futures.Future[tuple[np.ndarray, np.ndarray]] | None = None,
+        extra_capacity: int = 0,
+        ivf_nlist: int | None = None,
+        ivf_nprobe: int | None = None,
     ) -> "ConformalRaBitQ":
         mu_np = np.ascontiguousarray(tensors["rabitq.mu_key"], dtype=np.float32)
         pcs_np = np.ascontiguousarray(tensors["rabitq.pcs_key"], dtype=np.float32)
@@ -2518,6 +2795,7 @@ class ConformalRaBitQ:
         dk_m = int(meta["d_key"])
         if is_res and kb_m not in (1, 4):
             raise SRMSecurityError(f"exrabitq only supports key_bits in (1, 4), got {kb_m}")
+        # Always defer Haar QR until AFTER all tensor, chunk, Zstd, and erased_mask checks succeed
         obj = cls(
             mu_key=torch.from_numpy(mu_np),
             pcs_key=torch.from_numpy(pcs_np),
@@ -2526,7 +2804,10 @@ class ConformalRaBitQ:
             rerank_k=int(meta["rerank_k"]),
             seed=seed,
             device=device,
+            ivf_nlist=ivf_nlist,
+            ivf_nprobe=ivf_nprobe,
             residual=is_res,
+            _defer_Q=True,
         )
         obj.tau_hi = float(meta["tau_hi"])
         obj.tau_lo = float(meta["tau_lo"])
@@ -2534,6 +2815,8 @@ class ConformalRaBitQ:
         if not all(math.isfinite(x) for x in (obj.tau_hi, obj.tau_lo, obj.delta_gap)):
             raise ValueError("Non-finite conformal thresholds in rabitq metadata")
 
+        extra_cap = max(0, int(extra_capacity))
+        res_bufs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, int] | None = None
         if is_res:
             for req_k in ("rabitq.packed_sign", "rabitq.beta_f16", "rabitq.f1b_f16"):
                 if req_k not in tensors:
@@ -2541,77 +2824,220 @@ class ConformalRaBitQ:
             ps_raw = tensors["rabitq.packed_sign"]
             bf_raw = tensors["rabitq.beta_f16"]
             f1_raw = tensors["rabitq.f1b_f16"]
-            if ps_raw.ndim != 2 or ps_raw.dtype != np.uint8 or ps_raw.shape[1] != dk_m // 8:
+            rb_m = dk_m // 8
+            if ps_raw.ndim != 2 or ps_raw.dtype != np.uint8 or ps_raw.shape[1] != rb_m:
                 raise SRMSecurityError(f"Invalid rabitq.packed_sign shape/dtype: {ps_raw.shape} {ps_raw.dtype}")
             n_ent = int(ps_raw.shape[0])
             if bf_raw.ndim != 1 or bf_raw.dtype != np.float16 or bf_raw.shape[0] != n_ent:
                 raise SRMSecurityError(f"Invalid rabitq.beta_f16 shape/dtype: {bf_raw.shape} {bf_raw.dtype}")
             if f1_raw.ndim != 1 or f1_raw.dtype != np.float16 or f1_raw.shape[0] != n_ent:
                 raise SRMSecurityError(f"Invalid rabitq.f1b_f16 shape/dtype: {f1_raw.shape} {f1_raw.dtype}")
-            obj.packed_sign = np.ascontiguousarray(ps_raw, dtype=np.uint8)
-            obj.beta_f16 = np.ascontiguousarray(bf_raw, dtype=np.float16)
-            obj.f1b_f16 = np.ascontiguousarray(f1_raw, dtype=np.float16)
-            if not np.isfinite(obj.beta_f16.astype(np.float32)).all():
+            if not np.isfinite(bf_raw.astype(np.float32)).all():
                 raise SRMSecurityError("Non-finite values in rabitq.beta_f16")
-            if not np.isfinite(obj.f1b_f16.astype(np.float32)).all():
+            if not np.isfinite(f1_raw.astype(np.float32)).all():
                 raise SRMSecurityError("Non-finite values in rabitq.f1b_f16")
-            obj.n_entries = n_ent
+
+            # Validate ALL 4-bit bounds, chunk metadata, and zstd frame headers BEFORE allocating any buffer!
+            alloc_cap = n_ent + extra_cap
+            ex_row_bytes = rb_m * 3
+            f4_raw: np.ndarray | None = None
+            has_z = False
+            ex3_z: np.ndarray | None = None
+            ex3_r: np.ndarray | None = None
+            preval_jobs: list[tuple[int, int, int, int]] | None = None
+            preval_single = False
+            exp_ex3 = n_ent * ex_row_bytes
             if obj.key_bits == 4:
                 if "rabitq.f4b_f16" not in tensors:
                     raise SRMSecurityError("Missing required rabitq.f4b_f16 for 4-bit exrabitq.")
                 f4_raw = tensors["rabitq.f4b_f16"]
                 if f4_raw.ndim != 1 or f4_raw.dtype != np.float16 or f4_raw.shape[0] != n_ent:
                     raise SRMSecurityError(f"Invalid rabitq.f4b_f16 shape/dtype: {f4_raw.shape} {f4_raw.dtype}")
-                obj.f4b_f16 = np.ascontiguousarray(f4_raw, dtype=np.float16)
-                if not np.isfinite(obj.f4b_f16.astype(np.float32)).all():
+                if not np.isfinite(f4_raw.astype(np.float32)).all():
                     raise SRMSecurityError("Non-finite values in rabitq.f4b_f16")
                 has_z = "rabitq.packed_ex3_zstd" in tensors
                 has_r = "rabitq.packed_ex3" in tensors
                 if has_z == has_r:
                     raise SRMSecurityError("exrabitq 4-bit requires exactly one of packed_ex3_zstd or packed_ex3.")
-                exp_ex3 = n_ent * (dk_m // 8) * 3
+                if exp_ex3 > _MAX_RABITQ_ZSTD_BYTES or (alloc_cap * ex_row_bytes) > _MAX_RABITQ_ZSTD_BYTES:
+                    raise SRMSecurityError(
+                        f"exrabitq 4-bit allocation ({alloc_cap} rows x {ex_row_bytes} B) exceeds safety cap {_MAX_RABITQ_ZSTD_BYTES}."
+                    )
                 if has_z:
-                    ex3_z = tensors["rabitq.packed_ex3_zstd"]
-                    if ex3_z.ndim != 1 or ex3_z.dtype != np.uint8:
+                    raw_ex3_z = tensors["rabitq.packed_ex3_zstd"]
+                    if not isinstance(raw_ex3_z, np.ndarray) or raw_ex3_z.ndim != 1 or raw_ex3_z.dtype != np.uint8:
                         raise SRMSecurityError("Invalid rabitq.packed_ex3_zstd shape/dtype.")
-                    raw_ex3 = _zstd_decompress_exact(ex3_z, exp_ex3, "rabitq.packed_ex3_zstd")
-                    obj.packed_ex3 = np.frombuffer(raw_ex3, dtype=np.uint8).copy().reshape(n_ent, (dk_m // 8) * 3)
+                    ex3_z = np.ascontiguousarray(raw_ex3_z, dtype=np.uint8)
+                    if not _HAS_ZSTD:
+                        raise ImportError(
+                            "Loading zstd-compressed rabitq.packed_ex3_zstd requires `zstandard>=0.22.0`. Install with `pip install zstandard`."
+                        )
+                    src_mv_pre = memoryview(ex3_z.reshape(-1)).cast("B")
+                    validated_c = _validate_ex3_chunk_meta(
+                        meta.get("ex3_chunk_rows"),
+                        meta.get("ex3_chunk_bytes"),
+                        n_ent=n_ent,
+                        row_bytes=ex_row_bytes,
+                        compressed_nbytes=len(src_mv_pre),
+                        label="rabitq.packed_ex3_zstd",
+                    )
+                    if validated_c is not None:
+                        c_rows, c_bytes = validated_c
+                        preval_jobs = []
+                        s_off = 0
+                        d_off = 0
+                        for rv, bv in zip(c_rows, c_bytes):
+                            d_len = rv * ex_row_bytes
+                            _validate_zstd_frames(
+                                src_mv_pre[s_off : s_off + bv], d_len, "rabitq.packed_ex3_zstd", max_frames=1
+                            )
+                            preval_jobs.append((s_off, s_off + bv, d_off, d_off + d_len))
+                            s_off += bv
+                            d_off += d_len
+                    else:
+                        _validate_zstd_frames(
+                            src_mv_pre, exp_ex3, "rabitq.packed_ex3_zstd", max_frames=_MAX_EX3_CHUNKS
+                        )
+                        preval_single = True
                 else:
+                    if meta.get("ex3_chunk_rows") is not None or meta.get("ex3_chunk_bytes") is not None:
+                        raise SRMSecurityError("Uncompressed rabitq.packed_ex3 must not carry ex3_chunk_* metadata.")
                     ex3_r = tensors["rabitq.packed_ex3"]
-                    if ex3_r.ndim != 2 or ex3_r.dtype != np.uint8 or ex3_r.shape != (n_ent, (dk_m // 8) * 3):
+                    if ex3_r.ndim != 2 or ex3_r.dtype != np.uint8 or ex3_r.shape != (n_ent, ex_row_bytes):
                         raise SRMSecurityError(f"Invalid rabitq.packed_ex3 shape/dtype: {ex3_r.shape} {ex3_r.dtype}")
-                    obj.packed_ex3 = np.ascontiguousarray(ex3_r, dtype=np.uint8)
+            elif (alloc_cap * (rb_m + 5)) > _MAX_RABITQ_ZSTD_BYTES:
+                raise SRMSecurityError(f"exrabitq 1-bit allocation exceeds safety cap {_MAX_RABITQ_ZSTD_BYTES}.")
+
+            # Validate erased_mask BEFORE allocating large residual arrays (checks raw bytes for both uint8 & bool_)
+            if "rabitq.erased_mask" in tensors:
+                er_chk = tensors["rabitq.erased_mask"]
+                if (
+                    not isinstance(er_chk, np.ndarray)
+                    or er_chk.ndim != 1
+                    or er_chk.shape != (n_ent,)
+                    or er_chk.dtype not in (np.uint8, np.bool_)
+                    or (er_chk.size > 0 and bool(np.any(er_chk.view(np.uint8) > 1)))
+                ):
+                    raise SRMSecurityError(
+                        f"Invalid rabitq.erased_mask: expected 1D bool/uint8 binary array of len {n_ent}."
+                    )
+
+            if extra_cap > 0:
+                ps_buf = np.empty((alloc_cap, rb_m), dtype=np.uint8)
+                ps_buf[:n_ent] = ps_raw
+                bf_buf = np.empty(alloc_cap, dtype=np.float16)
+                bf_buf[:n_ent] = bf_raw
+                f1_buf = np.empty(alloc_cap, dtype=np.float16)
+                f1_buf[:n_ent] = f1_raw
+            else:
+                ps_buf = np.ascontiguousarray(ps_raw, dtype=np.uint8)
+                bf_buf = np.ascontiguousarray(bf_raw, dtype=np.float16)
+                f1_buf = np.ascontiguousarray(f1_raw, dtype=np.float16)
+            obj.n_entries = n_ent
+            ex3_buf: np.ndarray | None = None
+            f4_buf: np.ndarray | None = None
+            if obj.key_bits == 4:
+                assert f4_raw is not None
+                if extra_cap > 0:
+                    f4_buf = np.empty(alloc_cap, dtype=np.float16)
+                    f4_buf[:n_ent] = f4_raw
+                else:
+                    f4_buf = np.ascontiguousarray(f4_raw, dtype=np.float16)
+                if has_z:
+                    assert ex3_z is not None
+                    ex3_buf = np.empty((alloc_cap, ex_row_bytes), dtype=np.uint8)
+                    _zstd_decompress_into_array(
+                        ex3_z,
+                        ex3_buf,
+                        exp_ex3,
+                        "rabitq.packed_ex3_zstd",
+                        prevalidated_jobs=preval_jobs,
+                        prevalidated_single=preval_single,
+                    )
+                else:
+                    assert ex3_r is not None
+                    if extra_cap > 0:
+                        ex3_buf = np.empty((alloc_cap, ex_row_bytes), dtype=np.uint8)
+                        ex3_buf[:n_ent] = ex3_r
+                    else:
+                        ex3_buf = np.ascontiguousarray(ex3_r, dtype=np.uint8)
+            res_bufs = (ps_buf, bf_buf, f1_buf, ex3_buf, f4_buf, n_ent)
         else:
-            obj.packed_sign = np.ascontiguousarray(tensors["rabitq.packed_sign"]) if "rabitq.packed_sign" in tensors else None
+            # Validate erased_mask BEFORE copying legacy arrays
+            p4_raw = tensors.get("rabitq.packed_4bit")
+            ps_leg_raw = tensors.get("rabitq.packed_sign")
+            n_leg = (
+                int(p4_raw.shape[0])
+                if (obj.key_bits == 4 and p4_raw is not None)
+                else (0 if ps_leg_raw is None else int(ps_leg_raw.shape[0]))
+            )
+            if "rabitq.erased_mask" in tensors:
+                er_leg = tensors["rabitq.erased_mask"]
+                if (
+                    not isinstance(er_leg, np.ndarray)
+                    or er_leg.ndim != 1
+                    or er_leg.shape != (n_leg,)
+                    or er_leg.dtype not in (np.uint8, np.bool_)
+                    or (er_leg.size > 0 and bool(np.any(er_leg.view(np.uint8) > 1)))
+                ):
+                    raise SRMSecurityError(
+                        f"Invalid rabitq.erased_mask: expected 1D bool/uint8 binary array of len {n_leg}."
+                    )
+            obj.packed_sign = np.ascontiguousarray(ps_leg_raw) if ps_leg_raw is not None else None
             obj.packed_mag = np.ascontiguousarray(tensors["rabitq.packed_mag"]) if "rabitq.packed_mag" in tensors else None
-            obj.packed_4bit = np.ascontiguousarray(tensors["rabitq.packed_4bit"]) if "rabitq.packed_4bit" in tensors else None
+            obj.packed_4bit = np.ascontiguousarray(p4_raw) if p4_raw is not None else None
             obj.alpha_f16 = np.ascontiguousarray(tensors["rabitq.alpha_f16"]) if "rabitq.alpha_f16" in tensors else None
             if obj.alpha_f16 is not None and not np.isfinite(obj.alpha_f16.astype(np.float32)).all():
                 raise ValueError("Non-finite values in rabitq.alpha_f16")
-            if obj.key_bits == 4 and obj.packed_4bit is not None:
-                obj.n_entries = int(obj.packed_4bit.shape[0])
-            else:
-                obj.n_entries = 0 if obj.packed_sign is None else int(obj.packed_sign.shape[0])
+            obj.n_entries = n_leg
 
+        # Validate erased_mask strictly for both residual and legacy modes (including raw bytes of bool_)
         if "rabitq.erased_mask" in tensors:
-            er_arr = np.ascontiguousarray(tensors["rabitq.erased_mask"], dtype=bool)
-            obj._n_erased = int(np.count_nonzero(er_arr))
+            er_raw = tensors["rabitq.erased_mask"]
+            if (
+                not isinstance(er_raw, np.ndarray)
+                or er_raw.ndim != 1
+                or er_raw.shape != (obj.n_entries,)
+                or er_raw.dtype not in (np.uint8, np.bool_)
+                or (er_raw.size > 0 and bool(np.any(er_raw.view(np.uint8) > 1)))
+            ):
+                raise SRMSecurityError(
+                    f"Invalid rabitq.erased_mask: expected 1D bool/uint8 binary array of len {obj.n_entries}."
+                )
+            er_valid = np.ascontiguousarray(er_raw, dtype=bool)
+            n_erased_valid = int(np.count_nonzero(er_valid))
         else:
-            er_arr = np.zeros(obj.n_entries, dtype=bool)
-            obj._n_erased = 0
+            er_valid = None
+            n_erased_valid = 0
+
+        # Resolve or compute Haar QR matrix strictly AFTER all validation & decompression succeed
+        if Q_future is not None:
+            q_np, q_t_np = Q_future.result()
+            if (
+                not isinstance(q_np, np.ndarray)
+                or not isinstance(q_t_np, np.ndarray)
+                or q_np.shape != (dk_m, dk_m)
+                or q_t_np.shape != (dk_m, dk_m)
+                or q_np.dtype != np.float32
+                or q_t_np.dtype != np.float32
+            ):
+                raise SRMSecurityError(f"Invalid precomputed Haar rotation shape/dtype for d_key={dk_m}.")
+            obj.Q_np, obj._Q_T_np = q_np, q_t_np
+        else:
+            obj.Q_np, obj._Q_T_np = _build_haar_rotation(dk_m, seed)
 
         if is_res:
-            assert obj.packed_sign is not None and obj.beta_f16 is not None and obj.f1b_f16 is not None
-            obj._adopt_residual_buffers(
-                obj.packed_sign,
-                obj.beta_f16,
-                obj.f1b_f16,
-                obj.packed_ex3,
-                obj.f4b_f16,
-                er_arr,
-            )
+            assert res_bufs is not None
+            ps_buf, bf_buf, f1_buf, ex3_buf, f4_buf, n_ent = res_bufs
+            alloc_cap = int(ps_buf.shape[0])
+            er_buf = np.zeros(alloc_cap, dtype=bool)
+            if er_valid is not None:
+                er_buf[:n_ent] = er_valid
+            obj._n_erased = n_erased_valid
+            obj._adopt_residual_buffers(ps_buf, bf_buf, f1_buf, ex3_buf, f4_buf, er_buf, n_entries=n_ent)
         else:
-            obj.erased_mask = er_arr
+            obj.erased_mask = er_valid if er_valid is not None else np.zeros(obj.n_entries, dtype=bool)
+            obj._n_erased = n_erased_valid
             obj.rebuild_index()
 
         has_ivf_t = ("rabitq.ivf_centroids_f16" in tensors) or ("rabitq.ivf_doc_clusters" in tensors)

@@ -33,7 +33,7 @@ import numpy as np
 
 from . import _simd_cpu
 from .lexbloom import _resolve_batch_luts, select_dual_plane_indices
-from .serialization import SRMSecurityError
+from .serialization import MAX_ZSTD_WINDOW_BYTES, SRMSecurityError, validate_zstd_frames
 
 try:
     import zstandard as _zstd
@@ -680,55 +680,93 @@ def _decode_bmw_block(
     return doc_ids, tfs
 
 
-def _safe_zstd_decompress(raw: bytes, expected_bytes: int) -> bytes:
-    """Decompress zstd postings with strict anti-zip-bomb bounds (pre-header + streaming cap)."""
+def _safe_zstd_decompress_u8(raw_buf: memoryview | bytes | bytearray, expected_bytes: int) -> np.ndarray:
+    """Decompress zstd postings directly into a single uint8 ndarray (blocks zip-bombs & 2x copy spikes)."""
     if not HAS_ZSTD:
         raise ImportError(
             "Loading zstd-compressed KeyedBM25 postings requires `zstandard>=0.22.0`. "
             "Install it with `pip install zstandard`."
         )
-    if not raw:
-        if expected_bytes == 0:
-            return b""
+    if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, (int, np.integer)):
+        raise SRMSecurityError(f"Invalid expected_bytes={expected_bytes!r} for KeyedBM25 postings.")
+    exp_b = int(expected_bytes)
+    if exp_b < 0 or exp_b > _MAX_POSTINGS_BYTES:
+        raise SRMSecurityError(f"KeyedBM25 postings expected_bytes={exp_b} out of bounds [0, {_MAX_POSTINGS_BYTES}].")
+    src_mv = memoryview(raw_buf).cast("B")
+    if len(src_mv) == 0:
+        if exp_b == 0:
+            return np.empty(0, dtype=np.uint8)
         raise SRMSecurityError("Empty zstd payload for non-empty KeyedBM25 postings.")
-    try:
-        fp = _zstd.get_frame_parameters(raw)
-    except Exception as exc:
-        raise SRMSecurityError(f"Corrupted zstd frame header in KeyedBM25 postings: {exc}") from exc
 
-    unknown_sz = getattr(_zstd, "CONTENTSIZE_UNKNOWN", 0xFFFFFFFFFFFFFFFF)
-    error_sz = getattr(_zstd, "CONTENTSIZE_ERROR", 0xFFFFFFFFFFFFFFFE)
-    if fp.content_size == error_sz:
-        raise SRMSecurityError("Corrupted zstd frame content size in KeyedBM25 postings.")
-    if fp.content_size != unknown_sz and int(fp.content_size) > expected_bytes:
-        raise SRMSecurityError(
-            f"KeyedBM25 postings zstd frame claims {fp.content_size} bytes > expected {expected_bytes} (zip-bomb blocked)."
-        )
+    known_sum, all_known = validate_zstd_frames(
+        src_mv,
+        exp_b,
+        "KeyedBM25 postings",
+        max_frames=256,
+        max_window_bytes=MAX_ZSTD_WINDOW_BYTES,
+        exact_size=True,
+    )
 
-    dctx = _zstd.ZstdDecompressor()
+    dctx = _zstd.ZstdDecompressor(max_window_size=MAX_ZSTD_WINDOW_BYTES)
+    if all_known and known_sum == exp_b and exp_b <= max(1_048_576, len(src_mv) * 256):
+        out_arr = np.empty(exp_b, dtype=np.uint8)
+        mv = memoryview(out_arr).cast("B")
+        total = 0
+        try:
+            with dctx.stream_reader(src_mv, read_across_frames=True) as reader:
+                while total < exp_b:
+                    n = reader.readinto(mv[total:exp_b])
+                    if not n:
+                        break
+                    total += n
+                if total == exp_b and reader.read(1):
+                    raise SRMSecurityError(
+                        f"KeyedBM25 zstd postings exceeded expected {exp_b} bytes (zip-bomb blocked)."
+                    )
+        except SRMSecurityError:
+            raise
+        except Exception as exc:
+            raise SRMSecurityError(f"Failed to decompress KeyedBM25 zstd postings: {exc}") from exc
+        if total != exp_b:
+            raise SRMSecurityError(
+                f"KeyedBM25 zstd postings length mismatch: got {total} bytes, expected {exp_b}."
+            )
+        return out_arr
+
+    # Bounded streaming fallback for unknown-content-size or high-ratio frames
     chunks: list[bytes] = []
     total = 0
-    limit = expected_bytes + 1
+    limit = exp_b + 1
     try:
-        with dctx.stream_reader(io.BytesIO(raw), read_across_frames=True) as reader:
+        with dctx.stream_reader(src_mv, read_across_frames=True) as reader:
             while total < limit:
-                chunk = reader.read(min(65536, limit - total))
-                if not chunk:
+                ch = reader.read(min(65536, limit - total))
+                if not ch:
                     break
-                chunks.append(chunk)
-                total += len(chunk)
+                chunks.append(ch)
+                total += len(ch)
     except Exception as exc:
         raise SRMSecurityError(f"Failed to decompress KeyedBM25 zstd postings: {exc}") from exc
+    if total > exp_b:
+        raise SRMSecurityError(
+            f"KeyedBM25 zstd postings exceeded expected {exp_b} bytes (zip-bomb blocked)."
+        )
+    if total != exp_b:
+        raise SRMSecurityError(
+            f"KeyedBM25 zstd postings length mismatch: got {total} bytes, expected {exp_b}."
+        )
+    out_arr = np.empty(exp_b, dtype=np.uint8)
+    pos = 0
+    for ch in chunks:
+        cl = len(ch)
+        out_arr[pos : pos + cl] = np.frombuffer(ch, dtype=np.uint8)
+        pos += cl
+    return out_arr
 
-    if total > expected_bytes:
-        raise SRMSecurityError(
-            f"KeyedBM25 zstd postings exceeded expected {expected_bytes} bytes (zip-bomb blocked)."
-        )
-    if total != expected_bytes:
-        raise SRMSecurityError(
-            f"KeyedBM25 zstd postings length mismatch: got {total} bytes, expected {expected_bytes}."
-        )
-    return b"".join(chunks)
+
+def _safe_zstd_decompress(raw: bytes, expected_bytes: int) -> bytes:
+    """Decompress zstd postings with strict anti-zip-bomb & RFC 8878 frame-structure bounds."""
+    return _safe_zstd_decompress_u8(raw, expected_bytes).tobytes()
 
 
 # ---------------------------------------------------------------------------
@@ -1497,8 +1535,15 @@ class KeyedBM25:
         }
         raw_post = np.ascontiguousarray(self.postings, dtype=np.uint8)
         if HAS_ZSTD and raw_post.nbytes > 0:
-            cctx = _zstd.ZstdCompressor(level=3)
-            comp = cctx.compress(raw_post.tobytes())
+            mv_post = memoryview(raw_post).cast("B")
+            threads = min(8, max(1, int(_simd_cpu.get_num_threads()))) if raw_post.nbytes >= (1024 * 1024) else 1
+            if threads > 1:
+                try:
+                    comp = _zstd.ZstdCompressor(level=3, threads=threads).compress(mv_post)
+                except Exception:
+                    comp = _zstd.ZstdCompressor(level=3).compress(mv_post)
+            else:
+                comp = _zstd.ZstdCompressor(level=3).compress(mv_post)
             if len(comp) < raw_post.nbytes:
                 tensors["kbm25.postings_zstd"] = np.frombuffer(comp, dtype=np.uint8).copy()
             else:
@@ -1655,13 +1700,31 @@ class KeyedBM25:
                     f"KeyedBM25 postings_nbytes mismatch: meta={m_pb!r}, term_offsets[-1]={expected_bytes}."
                 )
 
-        # Tight mathematical upper bound on valid uncompressed posting size (blocks forged huge offsets)
+        # Tight mathematical upper bound on valid uncompressed posting size (blocks forged huge offsets & RLE DoS)
+        total_dl = int(dl_raw.astype(np.int64).sum()) if n_entries > 0 else 0
+        n_nonempty = int(np.count_nonzero(dl_raw > 0)) if n_entries > 0 else 0
         if v == 0:
             max_exact_bytes = 0
         else:
             df_u64 = df_raw.astype(np.uint64)
             n_blocks_total = int(((df_u64 + np.uint64(BMW_BLOCK_SIZE - 1)) // np.uint64(BMW_BLOCK_SIZE)).sum())
             total_postings = int(df_u64.sum())
+            # Cross-check posting count against non-empty document lengths: zero-length corpus cannot hold vocabulary
+            # terms, no term can exceed n_nonempty docs, and a single delimited path/URL/code token (dl=1) may emit
+            # up to _MAX_INPUT_CHARS // 2 subparts (exact tokenizer ceiling, zero false rejects on long paths/URLs).
+            if total_dl == 0 or n_nonempty == 0:
+                raise SRMSecurityError(
+                    f"KeyedBM25 vocab_size={v} is inconsistent with zero total document length (dl_u16 all zero)."
+                )
+            if bool(np.any(df_raw > n_nonempty)):
+                raise SRMSecurityError(
+                    f"KeyedBM25 term_df exceeds non-empty document count ({n_nonempty})."
+                )
+            max_postings_from_dl = n_nonempty * (_MAX_INPUT_CHARS // 2)
+            if total_postings > max_postings_from_dl:
+                raise SRMSecurityError(
+                    f"KeyedBM25 total postings ({total_postings}) exceeds bound from dl_u16 ({max_postings_from_dl})."
+                )
             # Each block has 8-byte header; each posting is at most 5B LEB128 (33-bit) + 1B TF = 6B
             max_exact_bytes = n_blocks_total * _BMW_HDR_SIZE + total_postings * 6
 
@@ -1672,11 +1735,10 @@ class KeyedBM25:
             )
 
         if has_zstd:
-            decompressed = _safe_zstd_decompress(
-                np.ascontiguousarray(p_raw, dtype=np.uint8).tobytes(),
+            postings = _safe_zstd_decompress_u8(
+                memoryview(np.ascontiguousarray(p_raw, dtype=np.uint8)).cast("B"),
                 expected_bytes=expected_bytes,
             )
-            postings = np.frombuffer(decompressed, dtype=np.uint8).copy()
         else:
             postings = np.ascontiguousarray(p_raw, dtype=np.uint8).copy()
             if int(postings.shape[0]) != expected_bytes:
@@ -2019,6 +2081,42 @@ class KeyedBM25:
         top_scores = np.asarray([x[0] for x in heap], dtype=np.float32)
         return top_ids, top_scores
 
+    def _build_c_qweights(
+        self, q_hashes: np.ndarray, resolved: list[tuple[int, int, float]]
+    ) -> tuple[np.ndarray, dict[int, float]] | None:
+        """Compute exact float32 weights `exact_idf / idf_compacted` plus the matching per-hash
+        effective IDF `idf_compacted * float(qw)` so C99 compacted scoring and Python delta scoring
+        agree bit-for-bit even on exact BM25 score ties.
+        """
+        n_q = int(q_hashes.shape[0])
+        if n_q == 0 or self.n_live <= 0:
+            return None
+        res_map = {h: (tidx, exact_idf) for h, tidx, exact_idf in resolved}
+        qw = np.zeros(n_q, dtype=np.float32)
+        eff_idf_map: dict[int, float] = {}
+        n_live = int(self.n_live)
+        for i, h_raw in enumerate(q_hashes.tolist()):
+            h_int = int(h_raw)
+            item = res_map.get(h_int)
+            if item is None:
+                continue
+            tidx, exact_idf = item
+            if tidx < 0 or exact_idf <= 0.0:
+                continue
+            c_df = int(self.term_df[tidx])
+            if c_df <= 0:
+                continue
+            idf_c = _bm25_idf(min(c_df, n_live), n_live)
+            if idf_c <= 0.0 or not math.isfinite(idf_c):
+                return None
+            w = exact_idf / idf_c
+            if not (w > 0.0 and math.isfinite(w)):
+                return None
+            w_f32 = np.float32(w)
+            qw[i] = w_f32
+            eff_idf_map[h_int] = idf_c * float(w_f32)
+        return qw, eff_idf_map
+
     def _bmw_search_raw(
         self,
         q_hashes: np.ndarray,
@@ -2031,15 +2129,14 @@ class KeyedBM25:
         if topk <= 0 or q_hashes.size == 0 or self.n_entries == 0:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
 
-        can_use_c = (
-            self._n_superseded == 0
-            and not self._delta_postings
-            and self.k1 == BM25_K1
-            and self.b == BM25_B
+        is_clean_compacted = self._n_superseded == 0 and not self._delta_postings
+        c_bmw_fn = (
+            getattr(_simd_cpu, "kbm25_bmw_search", None)
+            if (self.k1 == BM25_K1 and self.b == BM25_B)
+            else None
         )
-        c_bmw_fn = getattr(_simd_cpu, "kbm25_bmw_search", None) if can_use_c else None
 
-        if c_bmw_fn is not None:
+        if is_clean_compacted and c_bmw_fn is not None:
             q_weights = np.ones(q_hashes.shape[0], dtype=np.float32)
             comp_scores, comp_ids, _q_idfs = c_bmw_fn(
                 self.term_hashes,
@@ -2069,14 +2166,43 @@ class KeyedBM25:
         else:
             compacted_mask = mask_np
 
-        comp_ids, comp_scores = self._bmw_search_compacted_python(
-            resolved, topk=topk, avgdl=avgdl, compacted_mask=compacted_mask
-        )
+        c_eff_idfs: dict[int, float] | None = None
+        if self._compacted_n == 0 or self.term_hashes.size == 0:
+            comp_ids = np.empty(0, dtype=np.int64)
+            comp_scores = np.empty(0, dtype=np.float32)
+        else:
+            c_qw_pair = self._build_c_qweights(q_hashes, resolved) if c_bmw_fn is not None else None
+            if c_bmw_fn is not None and c_qw_pair is not None:
+                c_qw, c_eff_idfs = c_qw_pair
+                if bool(np.any(c_qw > 0.0)):
+                    c_sc, c_id, _ = c_bmw_fn(
+                        self.term_hashes,
+                        self.term_offsets,
+                        self.term_df,
+                        self.postings,
+                        self.dl_u16,
+                        int(self.n_live),
+                        float(avgdl),
+                        q_hashes,
+                        c_qw,
+                        int(topk),
+                        active_mask=compacted_mask,
+                        build_avgdl=float(self._compacted_avgdl),
+                    )
+                    comp_ids = np.ascontiguousarray(c_id, dtype=np.int64).reshape(-1)
+                    comp_scores = np.ascontiguousarray(c_sc, dtype=np.float32).reshape(-1)
+                else:
+                    comp_ids = np.empty(0, dtype=np.int64)
+                    comp_scores = np.empty(0, dtype=np.float32)
+            else:
+                comp_ids, comp_scores = self._bmw_search_compacted_python(
+                    resolved, topk=topk, avgdl=avgdl, compacted_mask=compacted_mask
+                )
 
         if not self._delta_postings:
             return comp_ids, comp_scores
 
-        # Score disjoint live delta docs using exact same full-corpus IDF and avgdl
+        # Score disjoint live delta docs using exact same per-term IDF & avgdl as compacted base
         delta_acc: dict[int, float] = {}
         k1 = self.k1
         k1_p1 = k1 + 1.0
@@ -2090,11 +2216,12 @@ class KeyedBM25:
             d_map = self._delta_postings.get(h)
             if not d_map:
                 continue
+            use_idf = c_eff_idfs.get(h, idf) if c_eff_idfs is not None else idf
             for doc_id, tf in d_map.items():
                 if mask_np is not None and not bool(mask_np[doc_id]):
                     continue
                 dl = int(dl_u16[doc_id])
-                sc = idf * ((tf * k1_p1) / (tf + k1 * (one_m_b + dl * inv_avgdl)))
+                sc = use_idf * ((tf * k1_p1) / (tf + k1 * (one_m_b + dl * inv_avgdl)))
                 delta_acc[doc_id] = delta_acc.get(doc_id, 0.0) + sc
 
         if not delta_acc:
@@ -2127,14 +2254,13 @@ class KeyedBM25:
         if n_c == 0 or q_hashes.size == 0 or self.n_entries == 0:
             return np.zeros(n_c, dtype=np.float32)
 
-        can_use_c = (
-            self._n_superseded == 0
-            and not self._delta_postings
-            and self.k1 == BM25_K1
-            and self.b == BM25_B
+        is_clean_compacted = self._n_superseded == 0 and not self._delta_postings
+        c_sc_fn = (
+            getattr(_simd_cpu, "kbm25_score_candidates", None)
+            if (self.k1 == BM25_K1 and self.b == BM25_B)
+            else None
         )
-        c_sc_fn = getattr(_simd_cpu, "kbm25_score_candidates", None) if can_use_c else None
-        if c_sc_fn is not None:
+        if is_clean_compacted and c_sc_fn is not None:
             q_weights = np.ones(q_hashes.shape[0], dtype=np.float32)
             cands_c = np.ascontiguousarray(cand_ids, dtype=np.int64)
             out = np.ascontiguousarray(
@@ -2192,40 +2318,65 @@ class KeyedBM25:
         dl_u16 = self.dl_u16
         buf = self._postings_mv
 
-        # 1. Block-skip gallop over compacted postings for `comp_cands`
-        if comp_cands:
-            n_cc = len(comp_cands)
-            for _h, tidx, idf in resolved:
-                if tidx < 0 or idf <= 0.0:
-                    continue
-                pos = int(self.term_offsets[tidx])
-                end_off = int(self.term_offsets[tidx + 1])
-                c_idx = 0
-                while pos < end_off and c_idx < n_cc:
-                    if pos + _BMW_HDR_SIZE > end_off:
-                        raise SRMSecurityError("Truncated KeyedBM25 BMW block header during candidate scoring.")
-                    max_doc, _q8, n_docs, payload_len = _BMW_HDR_STRUCT.unpack_from(buf, pos)
-                    p_start = pos + _BMW_HDR_SIZE
-                    p_end = p_start + payload_len
-                    if n_docs < 1 or n_docs > BMW_BLOCK_SIZE or p_end > end_off:
-                        raise SRMSecurityError("Corrupted KeyedBM25 BMW block header bounds during candidate scoring.")
-                    if max_doc < comp_cands[c_idx]:
-                        pos = p_end
+        # 1. C99 fast path or Python block-skip gallop over compacted postings for `comp_cands`
+        c_eff_idfs_sc: dict[int, float] | None = None
+        if comp_cands and self.term_hashes.size > 0:
+            c_qw_pair_sc = self._build_c_qweights(q_hashes, resolved) if c_sc_fn is not None else None
+            if c_sc_fn is not None and c_qw_pair_sc is not None:
+                c_qw_sc, c_eff_idfs_sc = c_qw_pair_sc
+                if bool(np.any(c_qw_sc > 0.0)):
+                    cc_arr = np.asarray(comp_cands, dtype=np.int64)
+                    cc_sc = np.ascontiguousarray(
+                        c_sc_fn(
+                            self.term_hashes,
+                            self.term_offsets,
+                            self.term_df,
+                            self.postings,
+                            self.dl_u16,
+                            int(self.n_live),
+                            float(avgdl),
+                            q_hashes,
+                            c_qw_sc,
+                            cc_arr,
+                        ),
+                        dtype=np.float32,
+                    ).reshape(len(comp_cands))
+                    for d_id, sc_v in zip(comp_cands, cc_sc.tolist()):
+                        if sc_v > 0.0:
+                            scores_by_doc[d_id] = sc_v
+            else:
+                n_cc = len(comp_cands)
+                for _h, tidx, idf in resolved:
+                    if tidx < 0 or idf <= 0.0:
                         continue
-                    doc_ids, tfs = _decode_bmw_block(buf, p_start, n_docs, p_end)
-                    b_idx = 0
-                    n_b = len(doc_ids)
-                    while c_idx < n_cc and comp_cands[c_idx] <= max_doc:
-                        target = comp_cands[c_idx]
-                        b_idx = bisect_left(doc_ids, target, b_idx)
-                        if b_idx < n_b and doc_ids[b_idx] == target:
-                            tf = tfs[b_idx]
-                            dl = int(dl_u16[target])
-                            sc = idf * ((tf * k1_p1) / (tf + k1 * (one_m_b + dl * inv_avgdl)))
-                            scores_by_doc[target] = scores_by_doc.get(target, 0.0) + sc
-                            b_idx += 1
-                        c_idx += 1
-                    pos = p_end
+                    pos = int(self.term_offsets[tidx])
+                    end_off = int(self.term_offsets[tidx + 1])
+                    c_idx = 0
+                    while pos < end_off and c_idx < n_cc:
+                        if pos + _BMW_HDR_SIZE > end_off:
+                            raise SRMSecurityError("Truncated KeyedBM25 BMW block header during candidate scoring.")
+                        max_doc, _q8, n_docs, payload_len = _BMW_HDR_STRUCT.unpack_from(buf, pos)
+                        p_start = pos + _BMW_HDR_SIZE
+                        p_end = p_start + payload_len
+                        if n_docs < 1 or n_docs > BMW_BLOCK_SIZE or p_end > end_off:
+                            raise SRMSecurityError("Corrupted KeyedBM25 BMW block header bounds during candidate scoring.")
+                        if max_doc < comp_cands[c_idx]:
+                            pos = p_end
+                            continue
+                        doc_ids, tfs = _decode_bmw_block(buf, p_start, n_docs, p_end)
+                        b_idx = 0
+                        n_b = len(doc_ids)
+                        while c_idx < n_cc and comp_cands[c_idx] <= max_doc:
+                            target = comp_cands[c_idx]
+                            b_idx = bisect_left(doc_ids, target, b_idx)
+                            if b_idx < n_b and doc_ids[b_idx] == target:
+                                tf = tfs[b_idx]
+                                dl = int(dl_u16[target])
+                                sc = idf * ((tf * k1_p1) / (tf + k1 * (one_m_b + dl * inv_avgdl)))
+                                scores_by_doc[target] = scores_by_doc.get(target, 0.0) + sc
+                                b_idx += 1
+                            c_idx += 1
+                        pos = p_end
 
         # 2. Exact delta scoring for `delta_cands`
         if delta_cands and self._delta_postings:
@@ -2235,11 +2386,12 @@ class KeyedBM25:
                 d_map = self._delta_postings.get(h)
                 if not d_map:
                     continue
+                use_idf = c_eff_idfs_sc.get(h, idf) if c_eff_idfs_sc is not None else idf
                 for target in delta_cands:
                     tf = d_map.get(target)
                     if tf is not None:
                         dl = int(dl_u16[target])
-                        sc = idf * ((tf * k1_p1) / (tf + k1 * (one_m_b + dl * inv_avgdl)))
+                        sc = use_idf * ((tf * k1_p1) / (tf + k1 * (one_m_b + dl * inv_avgdl)))
                         scores_by_doc[target] = scores_by_doc.get(target, 0.0) + sc
 
         out = np.zeros(n_c, dtype=np.float32)

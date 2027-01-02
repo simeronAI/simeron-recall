@@ -15,7 +15,7 @@ import torch
 
 from . import _simd_cpu
 from .kernels import lexbloom_scan_k4
-from .serialization import SRMSecurityError
+from .serialization import MAX_ZSTD_WINDOW_BYTES, SRMSecurityError, validate_zstd_frames
 
 try:
     import zstandard as _zstd
@@ -324,20 +324,16 @@ def _decompress_bitsliced_zstd(comp_arr: np.ndarray, expected_bytes: int) -> byt
     if len(comp_bytes) == 0:
         raise SRMSecurityError("Empty lexbloom.bitsliced_zstd payload for non-empty index.")
 
-    try:
-        fp = _zstd.get_frame_parameters(comp_bytes)
-    except Exception as exc:
-        raise SRMSecurityError(f"Corrupted lexbloom.bitsliced_zstd frame header: {exc}") from exc
-    unknown_sz = getattr(_zstd, "CONTENTSIZE_UNKNOWN", 0xFFFFFFFFFFFFFFFF)
-    error_sz = getattr(_zstd, "CONTENTSIZE_ERROR", 0xFFFFFFFFFFFFFFFE)
-    if fp.content_size == error_sz:
-        raise SRMSecurityError("Corrupted lexbloom.bitsliced_zstd frame content size.")
-    if fp.content_size != unknown_sz and int(fp.content_size) != expected_bytes:
-        raise SRMSecurityError(
-            f"lexbloom.bitsliced_zstd content size mismatch: {fp.content_size} != {expected_bytes}"
-        )
+    validate_zstd_frames(
+        comp_bytes,
+        expected_bytes,
+        "lexbloom.bitsliced_zstd",
+        max_frames=256,
+        max_window_bytes=MAX_ZSTD_WINDOW_BYTES,
+        exact_size=True,
+    )
 
-    dctx = _zstd.ZstdDecompressor()
+    dctx = _zstd.ZstdDecompressor(max_window_size=MAX_ZSTD_WINDOW_BYTES)
     chunks: list[bytes] = []
     total = 0
     limit = expected_bytes + 1

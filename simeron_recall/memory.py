@@ -27,7 +27,13 @@ from .lexbloom import (
 )
 from .math_ops import best_cuda_low_dtype, build_zca_rff_prototypes, fit_abtt, make_orthogonal_bank_keys
 from .metadata import ColumnarMetadataStore
-from .rabitq import ConformalRaBitQ
+from .rabitq import (
+    ConformalRaBitQ,
+    _MAX_EX3_CHUNKS,
+    _MAX_RABITQ_ZSTD_BYTES,
+    _build_haar_rotation,
+    _validate_ex3_chunk_meta,
+)
 from .serialization import (
     SRMSecurityError,
     WAL_OP_ADD,
@@ -43,6 +49,7 @@ from .serialization import (
     read_wal_frames,
     save_srm_v2,
     save_srm_v2_bytes,
+    validate_zstd_frames,
     verify_key_check_tag,
     verify_srm_v2_mac,
     zero_bytearray,
@@ -159,24 +166,267 @@ def _encode_rabitq_wal_row(
     return WAL_VEC_RAW_F16, arr_f16.tobytes()
 
 
+_MAX_WAL_PREALLOC_HINT = 65_536
+_MAX_WAL_PREALLOC_BYTES = 64 * 1024 * 1024  # 64 MiB hard cap on pre-replay residual headroom
+
+
+def _safe_wal_add_hint(
+    wal_ops: list[dict[str, Any]],
+    base_n_records: int,
+    key_dim: int,
+    rq_meta: dict[str, Any] | None = None,
+) -> int:
+    """Compute a strictly codec-verified, byte-capped pre-allocation hint for `WAL_OP_ADD` replay.
+
+    Verifies exact codec + exact per-row vector payload byte length and caps total pre-allocated
+    residual headroom to <= 64 MiB so crafted Tier-1 WAL frames cannot trigger OOM amplification.
+    """
+    if not wal_ops or key_dim <= 0 or (key_dim % 8) != 0:
+        return 0
+    rb = int(key_dim) // 8
+    is_res = bool(isinstance(rq_meta, dict) and str(rq_meta.get("format", "")) == "exrabitq")
+    kb = int(rq_meta.get("key_bits", 4)) if isinstance(rq_meta, dict) else 4
+    if is_res:
+        alloc_row_bytes = (4 * rb + 7) if kb == 4 else (rb + 5)
+    else:
+        alloc_row_bytes = max(1, kb * rb + 3)
+    max_rows = min(_MAX_WAL_PREALLOC_HINT, _MAX_WAL_PREALLOC_BYTES // max(1, alloc_row_bytes))
+    if max_rows <= 0:
+        return 0
+
+    exp_rid = int(base_n_records)
+    total = 0
+    for op in wal_ops:
+        if int(op.get("op", -1)) != WAL_OP_ADD:
+            continue
+        sr = op.get("start_rid")
+        cnt = op.get("count")
+        vp = op.get("vec_payload")
+        vc = op.get("vec_codec")
+        if (
+            isinstance(sr, bool)
+            or not isinstance(sr, int)
+            or sr != exp_rid
+            or isinstance(cnt, bool)
+            or not isinstance(cnt, int)
+            or cnt < 0
+            or isinstance(vc, bool)
+            or not isinstance(vc, int)
+        ):
+            break
+        if cnt == 0:
+            continue
+        if vc == WAL_VEC_RAW_F16:
+            exp_row_sz = int(key_dim) * 2
+        elif vc == WAL_VEC_EXRABITQ_4B and is_res and kb == 4:
+            exp_row_sz = 9 + 4 * rb
+        elif vc == WAL_VEC_EXRABITQ_1B and is_res and kb == 1:
+            exp_row_sz = 7 + rb
+        elif vc == WAL_VEC_LEGACY_RABITQ and (not is_res) and kb in (1, 2, 4):
+            exp_row_sz = 6 + kb * rb
+        else:
+            break
+        if not isinstance(vp, (bytes, bytearray, memoryview)) or len(vp) != cnt * exp_row_sz:
+            break
+        total += cnt
+        exp_rid += cnt
+        if total >= max_rows:
+            return max_rows
+    return total
+
+
 def _replay_wal_ops_zstd(obj: Any, ops: list[dict[str, Any]]) -> None:
-    """Replay authenticated `SRMW` WAL operations onto a `backend='zstd'` `RecallStore` or `RecallMemory`."""
-    for op in ops:
+    """Replay authenticated `SRMW` WAL operations onto a `backend='zstd'` `RecallStore` or `RecallMemory`.
+
+    Coalesces consecutive compatible pre-quantized `WAL_OP_ADD` records (strictly respecting IVF
+    rebuild thresholds, exact quantized blob sizes, and per-op field lengths) so replaying dozens
+    or hundreds of single-document commits executes in single-digit milliseconds while preserving
+    100% bit-exact parity and fail-closed validation against sequential replay.
+    """
+    n_ops = len(ops)
+    idx = 0
+    while idx < n_ops:
+        op = ops[idx]
         code = int(op["op"])
         if code == WAL_OP_ADD:
-            start_rid = int(op["start_rid"])
-            count = int(op["count"])
-            if start_rid != obj.n_records:
+            first_start = int(op["start_rid"])
+            first_count = int(op["count"])
+            if first_start != obj.n_records:
                 raise SRMSecurityError(
-                    f"WAL OP_ADD start_rid mismatch: expected {obj.n_records}, got {start_rid}."
+                    f"WAL OP_ADD start_rid mismatch: expected {obj.n_records}, got {first_start}."
                 )
-            if count == 0:
+            if first_count < 0:
+                raise SRMSecurityError(f"Invalid negative WAL OP_ADD count: {first_count}")
+            if first_count == 0:
+                idx += 1
                 continue
-            vals_txt: list[str] = op["vals_txt"]
-            keys_txt: list[str] = op["keys_txt"] if op.get("keys_txt") is not None else vals_txt
-            meta_rows = op.get("meta_rows")
+
             vec_codec = int(op["vec_codec"])
+            # Only coalesce pre-quantized codecs (never RAW_F16, which encodes IVF rebuild boundaries!)
+            can_coalesce = (
+                obj.rabitq is not None
+                and vec_codec in (WAL_VEC_EXRABITQ_4B, WAL_VEC_EXRABITQ_1B, WAL_VEC_LEGACY_RABITQ)
+                and op.get("abtt_init") is None
+                and op.get("conformal") is None
+                and hasattr(obj.rabitq, "append_quantized_wal_batch")
+                and hasattr(obj.rabitq, "_expected_wal_blob_size")
+            )
+            if can_coalesce:
+                try:
+                    exp_row_sz = int(obj.rabitq._expected_wal_blob_size(vec_codec))  # type: ignore[attr-defined]
+                except (ValueError, TypeError) as exc:
+                    raise SRMSecurityError(f"Invalid WAL OP_ADD quantized codec {vec_codec}: {exc}") from exc
+
+                has_ivf = obj.rabitq.ivf is not None
+                sim_delta = len(obj.rabitq.ivf.delta_ids) if has_ivf else 0
+                if (not has_ivf) and (not obj.rabitq.residual_format):
+                    if obj.rabitq.ivf_nlist == 0:
+                        legacy_auto_thr = None
+                    elif obj.rabitq.ivf_nlist is not None:
+                        legacy_auto_thr = max(16, int(obj.rabitq.ivf_nlist))
+                    else:
+                        legacy_auto_thr = max(16, int(obj.rabitq.ivf_min_docs))
+                else:
+                    legacy_auto_thr = None
+
+                run_ops: list[dict[str, Any]] = []
+                exp_rid = obj.n_records
+                j = idx
+                while j < n_ops:
+                    op_j = ops[j]
+                    if int(op_j["op"]) != WAL_OP_ADD:
+                        break
+                    sr_j = int(op_j["start_rid"])
+                    cnt_j = int(op_j["count"])
+                    if sr_j != exp_rid or cnt_j < 0:
+                        if j == idx:
+                            raise SRMSecurityError(
+                                f"WAL OP_ADD start_rid/count mismatch: expected start_rid={exp_rid}, got {sr_j} (count={cnt_j})."
+                            )
+                        break
+                    if cnt_j == 0:
+                        j += 1
+                        continue
+                    if (
+                        int(op_j["vec_codec"]) != vec_codec
+                        or op_j.get("abtt_init") is not None
+                        or op_j.get("conformal") is not None
+                    ):
+                        break
+                    # Break BEFORE crossing any IVF rebuild/auto-build boundary so coalescing stays bit-exact!
+                    next_n = exp_rid + cnt_j
+                    if has_ivf:
+                        if (sim_delta + cnt_j) > max(8192, next_n // 4):
+                            break
+                        sim_delta += cnt_j
+                    elif legacy_auto_thr is not None and next_n >= legacy_auto_thr:
+                        break
+                    run_ops.append(op_j)
+                    exp_rid = next_n
+                    j += 1
+
+                if len(run_ops) > 1:
+                    all_vals: list[str] = []
+                    all_keys: list[str] = []
+                    all_meta_rows: list[dict[str, int]] = []
+                    any_meta = False
+                    payload_parts: list[bytes] = []
+                    total_count = 0
+
+                    for op_j in run_ops:
+                        cnt_j = int(op_j["count"])
+                        v_j = op_j.get("vals_txt")
+                        k_j = op_j["keys_txt"] if op_j.get("keys_txt") is not None else v_j
+                        mr_j = op_j.get("meta_rows")
+                        vp_j = op_j.get("vec_payload")
+                        if not isinstance(v_j, list) or len(v_j) != cnt_j:
+                            raise SRMSecurityError(
+                                f"WAL OP_ADD vals_txt length mismatch: got {len(v_j) if isinstance(v_j, list) else type(v_j).__name__}, expected {cnt_j}."
+                            )
+                        if not isinstance(k_j, list) or len(k_j) != cnt_j:
+                            raise SRMSecurityError(
+                                f"WAL OP_ADD keys_txt length mismatch: got {len(k_j) if isinstance(k_j, list) else type(k_j).__name__}, expected {cnt_j}."
+                            )
+                        if mr_j is not None and (not isinstance(mr_j, list) or len(mr_j) != cnt_j):
+                            raise SRMSecurityError(
+                                f"WAL OP_ADD meta_rows length mismatch: got {len(mr_j) if isinstance(mr_j, list) else type(mr_j).__name__}, expected {cnt_j}."
+                            )
+                        if not isinstance(vp_j, (bytes, bytearray)) or len(vp_j) != cnt_j * exp_row_sz:
+                            raise SRMSecurityError(
+                                f"WAL OP_ADD quantized payload length {len(vp_j) if isinstance(vp_j, (bytes, bytearray)) else -1} != expected {cnt_j * exp_row_sz}."
+                            )
+                        if mr_j is not None:
+                            any_meta = True
+                        all_vals.extend(v_j)
+                        all_keys.extend(k_j)
+                        payload_parts.append(bytes(vp_j))
+                        total_count += cnt_j
+
+                    if any_meta:
+                        for op_j in run_ops:
+                            cnt_j = int(op_j["count"])
+                            mr_j = op_j.get("meta_rows")
+                            if mr_j is None:
+                                all_meta_rows.extend({} for _ in range(cnt_j))
+                            else:
+                                all_meta_rows.extend(mr_j)
+                        comb_meta: list[dict[str, int]] | None = all_meta_rows
+                    else:
+                        comb_meta = None
+
+                    try:
+                        obj.metadata.validate_batch(total_count, metadata=comb_meta)
+                    except (ValueError, TypeError) as exc:
+                        raise SRMSecurityError(f"Invalid WAL OP_ADD metadata: {exc}") from exc
+
+                    comb_payload = b"".join(payload_parts)
+                    if len(comb_payload) != total_count * exp_row_sz:
+                        raise SRMSecurityError(
+                            f"WAL OP_ADD combined payload length {len(comb_payload)} != expected {total_count * exp_row_sz}."
+                        )
+                    old_rq_n = int(obj.rabitq.n_entries)
+                    try:
+                        obj.rabitq.append_quantized_wal_batch(
+                            vec_codec, comb_payload, expected_count=total_count, allow_erased=False
+                        )  # type: ignore[attr-defined]
+                    except (ValueError, TypeError) as exc:
+                        raise SRMSecurityError(f"Invalid WAL OP_ADD quantized blob: {exc}") from exc
+                    if int(obj.rabitq.n_entries) != old_rq_n + total_count:
+                        raise SRMSecurityError(
+                            f"WAL OP_ADD rabitq entry desync: {obj.rabitq.n_entries} != {old_rq_n + total_count}."
+                        )
+
+                    if obj.kbm25 is not None:
+                        obj.kbm25.add_batch(all_keys)
+                    if obj.lexbloom is not None:
+                        obj.lexbloom.add_batch(all_keys)
+                    assert obj.vault is not None
+                    obj.vault.add_batch(all_vals)
+                    try:
+                        obj.metadata.add_batch(total_count, metadata=comb_meta)
+                    except (ValueError, TypeError) as exc:
+                        raise SRMSecurityError(f"Invalid WAL OP_ADD metadata: {exc}") from exc
+                    obj.n_records += total_count
+                    idx = j
+                    continue
+
+            count = first_count
+            vals_txt = op.get("vals_txt")
+            keys_txt = op["keys_txt"] if op.get("keys_txt") is not None else vals_txt
+            meta_rows = op.get("meta_rows")
             vec_payload: bytes = op["vec_payload"]
+            if not isinstance(vals_txt, list) or len(vals_txt) != count:
+                raise SRMSecurityError(
+                    f"WAL OP_ADD vals_txt length mismatch: got {len(vals_txt) if isinstance(vals_txt, list) else type(vals_txt).__name__}, expected {count}."
+                )
+            if not isinstance(keys_txt, list) or len(keys_txt) != count:
+                raise SRMSecurityError(
+                    f"WAL OP_ADD keys_txt length mismatch: got {len(keys_txt) if isinstance(keys_txt, list) else type(keys_txt).__name__}, expected {count}."
+                )
+            if meta_rows is not None and (not isinstance(meta_rows, list) or len(meta_rows) != count):
+                raise SRMSecurityError(
+                    f"WAL OP_ADD meta_rows length mismatch: got {len(meta_rows) if isinstance(meta_rows, list) else type(meta_rows).__name__}, expected {count}."
+                )
 
             if obj.rabitq is None:
                 abtt = op.get("abtt_init")
@@ -234,7 +484,9 @@ def _replay_wal_ops_zstd(obj: Any, ops: list[dict[str, Any]]) -> None:
                 row_sz = len(vec_payload) // count
                 blobs = [vec_payload[i * row_sz : (i + 1) * row_sz] for i in range(count)]
                 try:
-                    obj.rabitq.append_quantized_wal_batch(vec_codec, blobs)  # type: ignore[attr-defined]
+                    obj.rabitq.append_quantized_wal_batch(
+                        vec_codec, blobs, allow_erased=False
+                    )  # type: ignore[attr-defined]
                 except (ValueError, TypeError) as exc:
                     raise SRMSecurityError(f"Invalid WAL OP_ADD quantized blob: {exc}") from exc
             else:
@@ -258,6 +510,7 @@ def _replay_wal_ops_zstd(obj: Any, ops: list[dict[str, Any]]) -> None:
             except (ValueError, TypeError) as exc:
                 raise SRMSecurityError(f"Invalid WAL OP_ADD metadata: {exc}") from exc
             obj.n_records += count
+            idx += 1
 
         elif code == WAL_OP_UPDATE:
             rid = int(op["rid"])
@@ -287,7 +540,9 @@ def _replay_wal_ops_zstd(obj: Any, ops: list[dict[str, Any]]) -> None:
                             f"WAL OP_UPDATE pre-quantized codec {vec_codec} requires ConformalRaBitQ.update_row_wal."
                         )
                     try:
-                        obj.rabitq.update_row_wal(rid, vec_codec, vec_payload)  # type: ignore[attr-defined]
+                        obj.rabitq.update_row_wal(
+                            rid, vec_codec, vec_payload, allow_erased=False
+                        )  # type: ignore[attr-defined]
                     except (ValueError, TypeError) as exc:
                         raise SRMSecurityError(f"Invalid WAL OP_UPDATE quantized blob: {exc}") from exc
                 else:
@@ -305,6 +560,7 @@ def _replay_wal_ops_zstd(obj: Any, ops: list[dict[str, Any]]) -> None:
             except (ValueError, TypeError) as exc:
                 raise SRMSecurityError(f"Invalid WAL OP_UPDATE metadata: {exc}") from exc
             obj.tombstones.discard(rid)
+            idx += 1
 
         elif code == WAL_OP_DELETE:
             rid = int(op["rid"])
@@ -320,6 +576,7 @@ def _replay_wal_ops_zstd(obj: Any, ops: list[dict[str, Any]]) -> None:
                     obj.lexbloom.erase_row(rid)
                 obj.metadata.erase_row(rid)
                 obj.tombstones.add(rid)
+            idx += 1
         else:
             raise SRMSecurityError(f"Unknown WAL op code during replay: {code}")
 
@@ -526,6 +783,14 @@ def _validate_srm_v2_payload_inner(tensors: dict[str, np.ndarray], meta: dict[st
         wa = meta["wal_anchor_hex"]
         if not isinstance(wa, str) or len(bytes.fromhex(wa)) != 16:
             raise SRMSecurityError("Invalid wal_anchor_hex in .srm header.")
+    if "ivf_nlist" in meta and meta["ivf_nlist"] is not None:
+        iv_nl = meta["ivf_nlist"]
+        if isinstance(iv_nl, bool) or not isinstance(iv_nl, int) or not (0 <= iv_nl <= 65534):
+            raise SRMSecurityError(f"Invalid ivf_nlist in .srm header: {iv_nl!r}")
+    if "ivf_nprobe" in meta and meta["ivf_nprobe"] is not None:
+        iv_np = meta["ivf_nprobe"]
+        if isinstance(iv_np, bool) or not isinstance(iv_np, int) or not (1 <= iv_np <= 65534):
+            raise SRMSecurityError(f"Invalid ivf_nprobe in .srm header: {iv_np!r}")
 
     def _odd_factor(val: int) -> int:
         return val // (val & -val)
@@ -620,8 +885,12 @@ def _validate_srm_v2_payload_inner(tensors: dict[str, np.ndarray], meta: dict[st
             raise SRMSecurityError("Invalid rabitq metadata (expected dict).")
         if n_records == 0:
             raise SRMSecurityError("rabitq metadata present on empty (n_records=0) checkpoint.")
-        kb = int(rq_meta.get("key_bits", 0))
-        dk = int(rq_meta.get("d_key", 0))
+        raw_kb = rq_meta.get("key_bits", 0)
+        raw_dk = rq_meta.get("d_key", 0)
+        if isinstance(raw_kb, bool) or isinstance(raw_dk, bool) or not isinstance(raw_kb, int) or not isinstance(raw_dk, int):
+            raise SRMSecurityError(f"Invalid rabitq key_bits/d_key type: {raw_kb!r} / {raw_dk!r}")
+        kb = int(raw_kb)
+        dk = int(raw_dk)
         if kb not in (1, 2, 4) or dk != key_dim:
             raise SRMSecurityError(f"Invalid rabitq key_bits={kb} / d_key={dk}")
         if "seed" in rq_meta:
@@ -629,7 +898,10 @@ def _validate_srm_v2_payload_inner(tensors: dict[str, np.ndarray], meta: dict[st
                 raise SRMSecurityError("Invalid rabitq.seed type.")
             int(rq_meta["seed"])
         if "rerank_k" in rq_meta:
-            rk = int(rq_meta["rerank_k"])
+            raw_rk = rq_meta["rerank_k"]
+            if isinstance(raw_rk, bool) or not isinstance(raw_rk, int):
+                raise SRMSecurityError(f"Invalid rabitq.rerank_k type: {raw_rk!r}")
+            rk = int(raw_rk)
             if not (1 <= rk <= 1_000_000):
                 raise SRMSecurityError(f"Invalid rabitq.rerank_k={rk}")
         if "rabitq.mu_key" not in tensors or "rabitq.pcs_key" not in tensors:
@@ -662,13 +934,45 @@ def _validate_srm_v2_payload_inner(tensors: dict[str, np.ndarray], meta: dict[st
                     raise SRMSecurityError("Invalid rabitq.f4b_f16 shape/dtype")
                 ex3_z = tensors.get("rabitq.packed_ex3_zstd")
                 ex3_r = tensors.get("rabitq.packed_ex3")
+                ex3_row_bytes = (dk // 8) * 3
+                if n_records * ex3_row_bytes > _MAX_RABITQ_ZSTD_BYTES:
+                    raise SRMSecurityError("rabitq 4-bit exrabitq size exceeds 4 GiB safety cap.")
                 if (ex3_z is not None) == (ex3_r is not None):
                     raise SRMSecurityError("exrabitq 4-bit must include exactly one of rabitq.packed_ex3_zstd or rabitq.packed_ex3")
                 if ex3_z is not None:
                     if ex3_z.ndim != 1 or ex3_z.dtype != np.uint8:
                         raise SRMSecurityError("Invalid rabitq.packed_ex3_zstd shape/dtype")
-                elif ex3_r is None or ex3_r.dtype != np.uint8 or ex3_r.shape != (n_records, (dk // 8) * 3):
-                    raise SRMSecurityError("Invalid rabitq.packed_ex3 shape/dtype")
+                    validated_c = _validate_ex3_chunk_meta(
+                        rq_meta.get("ex3_chunk_rows"),
+                        rq_meta.get("ex3_chunk_bytes"),
+                        n_ent=n_records,
+                        row_bytes=ex3_row_bytes,
+                        compressed_nbytes=int(ex3_z.nbytes),
+                    )
+                    src_mv_v = memoryview(np.ascontiguousarray(ex3_z, dtype=np.uint8).reshape(-1)).cast("B")
+                    if validated_c is not None:
+                        c_rows_v, c_bytes_v = validated_c
+                        s_off_v = 0
+                        for rv_v, bv_v in zip(c_rows_v, c_bytes_v):
+                            validate_zstd_frames(
+                                src_mv_v[s_off_v : s_off_v + bv_v],
+                                rv_v * ex3_row_bytes,
+                                "rabitq.packed_ex3_zstd",
+                                max_frames=1,
+                            )
+                            s_off_v += bv_v
+                    else:
+                        validate_zstd_frames(
+                            src_mv_v,
+                            n_records * ex3_row_bytes,
+                            "rabitq.packed_ex3_zstd",
+                            max_frames=_MAX_EX3_CHUNKS,
+                        )
+                else:
+                    if rq_meta.get("ex3_chunk_rows") is not None or rq_meta.get("ex3_chunk_bytes") is not None:
+                        raise SRMSecurityError("Unexpected ex3_chunk_* metadata alongside uncompressed rabitq.packed_ex3.")
+                    if ex3_r is None or ex3_r.dtype != np.uint8 or ex3_r.shape != (n_records, ex3_row_bytes):
+                        raise SRMSecurityError("Invalid rabitq.packed_ex3 shape/dtype")
         else:
             if "rabitq.alpha_f16" not in tensors:
                 raise SRMSecurityError("Missing rabitq.alpha_f16")
@@ -687,8 +991,16 @@ def _validate_srm_v2_payload_inner(tensors: dict[str, np.ndarray], meta: dict[st
                     pm = tensors.get("rabitq.packed_mag")
                     if pm is None or pm.dtype != np.uint8 or pm.shape != (n_records, dk // 8):
                         raise SRMSecurityError("Invalid rabitq.packed_mag shape/dtype")
-        if "rabitq.erased_mask" in tensors and tensors["rabitq.erased_mask"].shape != (n_records,):
-            raise SRMSecurityError("rabitq.erased_mask shape mismatch")
+        if "rabitq.erased_mask" in tensors:
+            er_t = tensors["rabitq.erased_mask"]
+            if (
+                not isinstance(er_t, np.ndarray)
+                or er_t.ndim != 1
+                or er_t.shape != (n_records,)
+                or er_t.dtype not in (np.uint8, np.bool_)
+                or (er_t.size > 0 and bool(np.any(er_t.view(np.uint8) > 1)))
+            ):
+                raise SRMSecurityError("Invalid rabitq.erased_mask shape/dtype/values")
         for tk in ("tau_hi", "tau_lo", "delta_gap"):
             if not math.isfinite(float(rq_meta.get(tk, float("nan")))):
                 raise SRMSecurityError(f"Non-finite rabitq.{tk}")
@@ -2342,7 +2654,7 @@ class RecallMemory:
             tensors["tombstones"] = np.array(sorted(self.tombstones), dtype=np.int64)
 
         header_meta: dict[str, Any] = {
-            "version": "1.1.0",
+            "version": "1.2.0",
             "backend": self.backend,
             "mode": self.mode,
             "two_tier": self.two_tier,
@@ -2371,6 +2683,10 @@ class RecallMemory:
             header_meta["key_check"] = self._key_check
         if not omit_keyed_seeds:
             header_meta["ortho_key_seed"] = self.ortho_key_seed
+        if self._ivf_nlist is not None:
+            header_meta["ivf_nlist"] = int(self._ivf_nlist)
+        if self._ivf_nprobe is not None:
+            header_meta["ivf_nprobe"] = int(self._ivf_nprobe)
         return tensors, header_meta
 
     def save_bytes(self, passphrase: str | bytes | None = None, *, compat_v10: bool = False) -> bytes:
@@ -2588,6 +2904,8 @@ class RecallMemory:
             if saved_kb is None and rq_meta is not None:
                 saved_kb = int(rq_meta["key_bits"])
 
+            ivf_nl_meta = int(meta["ivf_nlist"]) if meta.get("ivf_nlist") is not None else None
+            ivf_np_meta = int(meta["ivf_nprobe"]) if meta.get("ivf_nprobe") is not None else None
             if backend == "1bit":
                 bsd = meta["bank"]
                 bank_seed = int(derived_sec["bank_seed"]) if derived_sec is not None else int(bsd["seed"])
@@ -2611,6 +2929,8 @@ class RecallMemory:
                     rabitq_seed=rq_seed,
                     lexbloom_salt=lex_salt,
                     secret_key=secret_key,
+                    ivf_nlist=ivf_nl_meta,
+                    ivf_nprobe=ivf_np_meta,
                     device=dev,
                     editable=False,
                     auto_grow=bool(bsd.get("auto_grow", True)),
@@ -2650,6 +2970,8 @@ class RecallMemory:
                     rabitq_seed=rq_seed,
                     lexbloom_salt=lex_salt,
                     secret_key=secret_key,
+                    ivf_nlist=ivf_nl_meta,
+                    ivf_nprobe=ivf_np_meta,
                     device=dev,
                     editable=True,
                     _skip_bank_init=True,
@@ -2661,11 +2983,31 @@ class RecallMemory:
                 obj._tier2_mac_key = bytes(derived_sec["tier2_mac_key"]) if derived_sec is not None else None
                 obj.vault = EncryptedZstdVault.from_tensors(tensors, vmeta, aead_key=vault_key)
 
-            obj.rabitq = (
-                ConformalRaBitQ.from_tensors(tensors, rq_meta, device=dev, seed_override=rq_seed)
-                if rq_meta is not None
-                else None
+            wal_add_hint = _safe_wal_add_hint(
+                wal_res.ops,
+                int(meta["n_records"]),
+                int(meta.get("key_dim") or (rq_meta or {}).get("d_key", 0)),
+                rq_meta=rq_meta,
             )
+            if rq_meta is not None:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="simeron-mem-load") as mpool:
+                    q_fut = mpool.submit(_build_haar_rotation, int(rq_meta["d_key"]), int(rq_seed))
+                    try:
+                        obj.rabitq = ConformalRaBitQ.from_tensors(
+                            tensors,
+                            rq_meta,
+                            device=dev,
+                            seed_override=rq_seed,
+                            Q_future=q_fut,
+                            extra_capacity=wal_add_hint,
+                            ivf_nlist=obj._ivf_nlist,
+                            ivf_nprobe=obj._ivf_nprobe,
+                        )
+                    except Exception:
+                        q_fut.cancel()
+                        raise
+            else:
+                obj.rabitq = None
             kbm25_meta = meta.get("kbm25")
             kbm_salt = (
                 hashlib.blake2b(bytes(derived_sec["lexbloom_salt"]) + b":kbm25", digest_size=32).digest()

@@ -15,7 +15,7 @@
   <a href="https://huggingface.co/spaces/SimeronAI/simeron-recall-demo">Demo</a> |
   <a href="https://arxiv.org/abs/2612.48768">Paper</a>
   <br>
-  <b>Version</b>: 1.1.0 | <b>License</b>: Apache-2.0 | <b>Python</b>: &gt;=3.10
+  <b>Version</b>: 1.2.0 | <b>License</b>: Apache-2.0 | <b>Python</b>: &gt;=3.10
 </p>
 
 **Simeron Recall stores an AI app's searchable memory in one encrypted file and recalls it with SOTA accuracy.**
@@ -237,7 +237,9 @@ Each one-million-token test hides 10 exact IDs and 10 semantic facts inside the 
 
 *Cohere-1M rows measure vector-only index build + disk save (`sqlite-vec bit`, LanceDB ANN, DuckDB VSS, Simeron `ConformalRaBitQ`), with no text or FTS plane.
 
-Single-document encrypted append (`RecallStore.open()` + `commit()`) on the 268 MiB Quora 523K vault: **0.68 ms** (`fsync=True`, `0.58 ms` `fsync=False`, `0.75 KiB` appended, `0/20` leaks) and **0.72 ms** with full passphrase encryption (`fsync=True`, `0.78 KiB` appended, `0/20` leaks), compared to 611 to 682 ms for a full-file rewrite, 1.42 ms for DuckDB `INSERT` (20K rows, unencrypted), and 4.97 ms for LanceDB `add()` (20K rows, unencrypted).
+Single-document encrypted append (`RecallStore.open()` + `commit()`) on the 268 MiB Quora 523K vault: **0.68 to 0.74 ms** (`fsync=True`, `0.58 to 0.67 ms` `fsync=False`, `0.75 KiB` appended, `0/20` leaks) and **0.72 to 0.80 ms** with full passphrase encryption (`fsync=True`, `0.78 KiB` appended, `0/20` leaks), compared to 0.26 ms for unencrypted `sqlite-vec` bit+FTS5 (`FULL`), 1.20 to 1.42 ms for DuckDB `INSERT` (20K rows, unencrypted), 4.86 to 4.97 ms for LanceDB `add()` (20K rows, unencrypted), and 379 to 385 ms for synchronous v1.2 compaction (down from 611 to 682 ms in v1.1).
+
+In v1.2.0, `compact_background()` runs compaction on a background worker with **0.64 ms** submit time while serving 193 concurrent hybrid searches at **2.20 ms** median (`3.15 ms` p95, `0/20` leaks). Parallel multi-frame Zstd, parallel Merkle MAC (`v4`), overlapped Haar rotation, and coalesced WAL replay cut Quora 523K cold-start ready time (`open + first query`) to **362 ms** (1-bit), **493 ms** (4-bit, `363 ms` reloading with 40 pending WAL frames), and **732 ms** (passphrase), ahead of Qdrant Edge (1,231 ms) and DuckDB Hybrid (2,719 ms) while unencrypted memory-mapped engines open faster (30 to 37 ms Zvec, 61 ms LanceDB, 104 ms `sqlite-vec`). Isolated CPU index RAM delta is **273 MiB** (1-bit) and **466 MiB** (4-bit) vs. 681 MiB Zvec INT8, 877 MiB LanceDB, 4.1 GiB Qdrant Edge, and 4.9 GiB DuckDB (2.7 MiB disk-scanning `sqlite-vec`), and 1% metadata pre-filtering (`5,229 / 523K` docs) leads all hybrid engines at **4.03 ms** and **98.54 NDCG@10** (100% purity) vs. 14.32 ms LanceDB Hybrid, 17.85 ms `sqlite-vec`, and 106.16 ms DuckDB Hybrid (dense-only unencrypted Zvec and Qdrant Edge run in 1.34 to 1.68 ms).
 
 #### Encryption overhead on BEIR datasets (SciFact, FiQA, TREC-COVID)
 
@@ -319,7 +321,7 @@ Check active protections at runtime with `store.security_report()`. See [SECURIT
 
 ## Limitations
 
-- **Single-writer files:** `RecallStore.open()` supports single-writer incremental encrypted WAL appends (`commit()`, ~0.7 ms per doc with automatic compaction) and `save()` writes a compacted snapshot. Simeron Recall fits local apps, per-user memory files, and single-writer workloads rather than multi-writer database clusters.
+- **Single-writer files:** `RecallStore.open()` supports single-writer incremental encrypted WAL appends (`commit()`, ~0.7 ms per doc with automatic or non-blocking `compact_background()` compaction) and `save()` writes a compacted snapshot. Simeron Recall fits local apps, per-user memory files, and single-writer workloads rather than multi-writer database clusters.
 - **Vector-only engines:** Pure vector libraries (`FAISS HNSW`, `USearch`) and unencrypted vector-only databases (`Zvec INT4`/`INT8`) scan faster in RAM because they skip keyword search and encryption, using 1.6x to 29x more disk space.
 - **Small multi-turn chat history:** On LoCoMo (10 small conversations, standard cats 1 to 4), LanceDB Hybrid scores 53.70 NDCG@10 vs. 49.65 for Simeron 4-bit (at 6.8x larger disk and 5.9x to 7.5x slower queries).
 - **1-bit storage trade-off:** Use default 4-bit unless disk space is tight. Switching to 1-bit shrinks files by 2.9x to 3.6x and beats DuckDB Hybrid, LanceDB, and `sqlite-vec` across 4 BEIR datasets (71.74 mean NDCG@10), though it trails 4-bit on FiQA, TREC-COVID, and pure vector Cohere-1M (80.7% vs. 96.3% R@10).

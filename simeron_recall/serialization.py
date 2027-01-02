@@ -405,7 +405,7 @@ def derive_secret_params(secret_key: bytes | str, file_salt: bytes | None = None
 
 
 def verify_key_check_tag(derived_tag: str, saved_tag: str) -> bool:
-    if not isinstance(saved_tag, str) or len(saved_tag) != 32:
+    if not isinstance(saved_tag, str) or len(saved_tag) != 32 or not saved_tag.isascii():
         return False
     return hmac.compare_digest(str(derived_tag), saved_tag)
 
@@ -511,11 +511,91 @@ def _to_contig_np(v: Any) -> np.ndarray:
         sys.byteorder == "big" and arr.dtype.byteorder == "=" and arr.dtype.itemsize > 1
     ):
         arr = arr.astype(arr.dtype.newbyteorder("<"))
+    # Preserve 0-D scalars verbatim (np.ascontiguousarray silently promotes shape () -> (1,))
+    if arr.ndim == 0:
+        return arr.copy() if not arr.flags.c_contiguous else arr
     return np.ascontiguousarray(arr)
 
 
-def compute_srm_v2_mac(mac_key: bytes, tensors: dict[str, np.ndarray], meta_json: str) -> str:
-    """Compute a keyed BLAKE2b-256 manifest MAC over canonical `srm_meta_json` and every tensor."""
+_MAC_V4_PREFIX = "v4:"
+_MAC_V4_CHUNK_BYTES = 4 * 1024 * 1024
+
+
+def _mac_worker_count() -> int:
+    try:
+        from . import _simd_cpu
+
+        t = int(_simd_cpu.get_num_threads())
+        if t > 0:
+            return min(8, t)
+    except Exception:
+        pass
+    return min(8, max(1, os.cpu_count() or 1))
+
+
+def _hash_mac_v4_leaf(args: tuple[bytes, bytes, bytes, bytes, int, int, int, memoryview | bytes]) -> bytes:
+    mac_key, kb, dt, shape_hdr, total_nb, c_idx, n_chunks, chunk_mv = args
+    h = hashlib.blake2b(key=mac_key, person=b"srm-t2-leafv4", digest_size=32)
+    h.update(struct.pack("<II", len(kb), len(dt)))
+    h.update(kb)
+    h.update(dt)
+    h.update(shape_hdr)
+    h.update(struct.pack("<QIIQ", total_nb, c_idx, n_chunks, len(chunk_mv)))
+    if len(chunk_mv) > 0:
+        h.update(chunk_mv)
+    return h.digest()
+
+
+def compute_srm_v2_mac_v4(mac_key: bytes, tensors: dict[str, np.ndarray], meta_json: str) -> str:
+    """Compute a parallel 2-level keyed BLAKE2b-256 Merkle MAC (`v4:<hex64>`) over metadata & tensors."""
+    mk = bytes(mac_key)
+    names = sorted(tensors.keys())
+    tasks: list[tuple[bytes, bytes, bytes, bytes, int, int, int, memoryview | bytes]] = []
+    total_payload_bytes = 0
+    for k in names:
+        kb = k.encode("utf-8")
+        arr = _to_contig_np(tensors[k])
+        dt = arr.dtype.str.encode("ascii")
+        shape_hdr = struct.pack("<I", arr.ndim) + b"".join(struct.pack("<Q", int(d)) for d in arr.shape)
+        nb = int(arr.nbytes)
+        total_payload_bytes += nb
+        if nb == 0:
+            tasks.append((mk, kb, dt, shape_hdr, 0, 0, 1, b""))
+        else:
+            mv = memoryview(arr.reshape(-1)).cast("B")
+            n_chunks = (nb + _MAC_V4_CHUNK_BYTES - 1) // _MAC_V4_CHUNK_BYTES
+            for c_idx in range(n_chunks):
+                off = c_idx * _MAC_V4_CHUNK_BYTES
+                tasks.append((mk, kb, dt, shape_hdr, nb, c_idx, n_chunks, mv[off : off + _MAC_V4_CHUNK_BYTES]))
+
+    workers = _mac_worker_count()
+    if workers > 1 and len(tasks) >= 2 and total_payload_bytes >= _MAC_V4_CHUNK_BYTES:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+            leaves = list(pool.map(_hash_mac_v4_leaf, tasks))
+    else:
+        leaves = [_hash_mac_v4_leaf(t) for t in tasks]
+
+    root = hashlib.blake2b(key=mk, person=b"srm-t2-rootv4", digest_size=32)
+    mj = meta_json.encode("utf-8")
+    root.update(struct.pack("<QQQ", len(mj), len(names), len(leaves)))
+    root.update(mj)
+    for leaf in leaves:
+        root.update(leaf)
+    return _MAC_V4_PREFIX + root.hexdigest()
+
+
+def compute_srm_v2_mac(
+    mac_key: bytes,
+    tensors: dict[str, np.ndarray],
+    meta_json: str,
+    *,
+    version: int = 3,
+) -> str:
+    """Compute a keyed BLAKE2b-256 manifest MAC (`version=3` sequential hex64 or `version=4` parallel tree)."""
+    if int(version) == 4:
+        return compute_srm_v2_mac_v4(mac_key, tensors, meta_json)
+    if int(version) != 3:
+        raise ValueError(f"Unsupported SRM MAC version: {version!r}")
     h = hashlib.blake2b(key=bytes(mac_key), person=b"srm-tier2-macv3", digest_size=32)
     mj = meta_json.encode("utf-8")
     h.update(struct.pack("<Q", len(mj)))
@@ -547,10 +627,17 @@ def verify_srm_v2_mac(
     meta_json: str | None,
     saved_mac: str | None,
 ) -> bool:
-    if not isinstance(saved_mac, str) or len(saved_mac) != 64 or not isinstance(meta_json, str):
+    if not isinstance(saved_mac, str) or not isinstance(meta_json, str):
         return False
-    expected = compute_srm_v2_mac(mac_key, tensors, meta_json)
-    return hmac.compare_digest(expected, saved_mac)
+    if _try_parse_mac_digest32(saved_mac) is None:
+        return False
+    if saved_mac.startswith(_MAC_V4_PREFIX) and len(saved_mac) == 67:
+        expected = compute_srm_v2_mac_v4(mac_key, tensors, meta_json)
+        return hmac.compare_digest(expected, saved_mac)
+    if len(saved_mac) == 64:
+        expected = compute_srm_v2_mac(mac_key, tensors, meta_json, version=3)
+        return hmac.compare_digest(expected, saved_mac)
+    return False
 
 
 def _get_aesgcm():
@@ -700,14 +787,165 @@ def _hash_file_range_blake2b(f: Any, length: int) -> bytes:
     return h.digest()
 
 
+MAX_ZSTD_WINDOW_BYTES = 32 * 1024 * 1024  # 32 MiB hard window cap (L1/L3 encoders use <= 2 MiB)
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def validate_zstd_frames(
+    src_mv: memoryview | bytes | bytearray,
+    max_bytes: int,
+    label: str,
+    *,
+    max_frames: int = 256,
+    max_window_bytes: int = MAX_ZSTD_WINDOW_BYTES,
+    exact_size: bool = True,
+) -> tuple[int, bool]:
+    """Shared RFC 8878 Zstd frame-structure pre-validator (zero-copy, fail-closed).
+
+    Walks every Zstd frame from byte 0 to `len(src_mv)` BEFORE any buffer allocation or
+    decompression, blocking:
+      - skippable frames (`0x184D2A50..5F`), external dictionary IDs, and non-standard magic,
+      - excessive `window_size > max_window_bytes` (default 32 MiB),
+      - `CONTENTSIZE_ERROR` or summed known `content_size > max_bytes`,
+      - illegal `btype == 3` (reserved) and `btype == 2, bsize == 0` (empty compressed block),
+      - lying `Frame_Content_Size` exceeding mathematical max output `frame_raw_rle + n_comp_blocks * block_max`
+        (and exact equality `frame_raw_rle == content_size` when `n_comp_blocks == 0`),
+      - excessive frame counts (`> max_frames`), truncated blocks/checksums, and trailing junk bytes.
+
+    Returns `(known_content_size_sum, all_frames_had_known_size)`.
+    """
+    if not _HAS_ZSTD:
+        raise ImportError(
+            f"Loading zstd-compressed {label} requires `zstandard>=0.22.0`. Install with `pip install zstandard`."
+        )
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, (int, np.integer)):
+        raise SRMSecurityError(f"Invalid max_bytes type for {label}: {max_bytes!r}")
+    max_b = int(max_bytes)
+    if max_b < 0 or max_b > 4 * 1024 * 1024 * 1024:
+        raise SRMSecurityError(f"Invalid max_bytes={max_b} for {label}")
+    mv = memoryview(src_mv).cast("B")
+    total_len = len(mv)
+    if total_len == 0:
+        if max_b == 0:
+            return 0, True
+        raise SRMSecurityError(f"Empty zstd payload for non-empty {label}")
+
+    unknown_sz = getattr(_zstd, "CONTENTSIZE_UNKNOWN", 0xFFFFFFFFFFFFFFFF)
+    error_sz = getattr(_zstd, "CONTENTSIZE_ERROR", 0xFFFFFFFFFFFFFFFE)
+    pos = 0
+    frames = 0
+    known_sum = 0
+    all_known = True
+    raw_rle_total = 0
+    blocks = 0
+    max_blocks = max(65536, (max_b // 1024) + 1024)
+
+    while pos < total_len:
+        frames += 1
+        if frames > max_frames:
+            raise SRMSecurityError(f"{label} zstd stream exceeds max frame count {max_frames}.")
+        if pos + 4 > total_len or mv[pos : pos + 4].tobytes() != _ZSTD_MAGIC:
+            raise SRMSecurityError(f"Invalid or skippable zstd frame magic in {label} at offset {pos}.")
+        sub = mv[pos:]
+        try:
+            hdr_sz = int(_zstd.frame_header_size(sub))
+            fp = _zstd.get_frame_parameters(sub)
+        except Exception as exc:
+            raise SRMSecurityError(f"Corrupted zstd frame header in {label}: {exc}") from exc
+        if hdr_sz < 5 or pos + hdr_sz > total_len:
+            raise SRMSecurityError(f"Truncated zstd frame header in {label} at offset {pos}.")
+        if fp.content_size == error_sz:
+            raise SRMSecurityError(f"Corrupted zstd frame content size in {label}.")
+        if int(fp.dict_id) != 0:
+            raise SRMSecurityError(f"External zstd dictionary ID not permitted in {label}.")
+        win_sz = int(fp.window_size)
+        has_fcs = fp.content_size != unknown_sz
+        fcs = int(fp.content_size) if has_fcs else -1
+        if win_sz < 0 or (win_sz == 0 and not (has_fcs and fcs == 0)) or win_sz > max_window_bytes:
+            raise SRMSecurityError(
+                f"{label} zstd frame window_size {win_sz} exceeds safety cap {max_window_bytes}."
+            )
+        if has_fcs:
+            known_sum += fcs
+            if known_sum > max_b:
+                raise SRMSecurityError(
+                    f"{label} zstd frame claims {known_sum} bytes > expected {max_b} (zip-bomb blocked)."
+                )
+        else:
+            all_known = False
+
+        block_max = min(win_sz, 131072)
+        frame_raw_rle = 0
+        n_comp_blocks = 0
+        pos += hdr_sz
+        while True:
+            blocks += 1
+            if blocks > max_blocks:
+                raise SRMSecurityError(f"{label} zstd stream exceeds maximum block count.")
+            if pos + 3 > total_len:
+                raise SRMSecurityError(f"Truncated zstd block header in {label}.")
+            bh = mv[pos] | (mv[pos + 1] << 8) | (mv[pos + 2] << 16)
+            pos += 3
+            last = bh & 1
+            btype = (bh >> 1) & 3
+            bsize = bh >> 3
+            if btype == 3:
+                raise SRMSecurityError(f"Reserved zstd block type in {label}.")
+            if btype == 2 and bsize == 0:
+                raise SRMSecurityError(f"Illegal zero-length compressed zstd block in {label}.")
+            if bsize > block_max:
+                raise SRMSecurityError(f"{label} zstd block size {bsize} exceeds RFC 8878 Block_Maximum_Size {block_max}.")
+            if btype in (0, 1):
+                frame_raw_rle += bsize
+                raw_rle_total += bsize
+                if raw_rle_total > max_bytes or (has_fcs and frame_raw_rle > fcs):
+                    raise SRMSecurityError(
+                        f"{label} zstd raw/RLE output exceeds limit {max_bytes} (zip-bomb blocked)."
+                    )
+            else:
+                n_comp_blocks += 1
+            wire = 1 if btype == 1 else bsize
+            if pos + wire > total_len:
+                raise SRMSecurityError(f"Truncated zstd block payload in {label}.")
+            pos += wire
+            if last:
+                break
+        if has_fcs:
+            if n_comp_blocks == 0:
+                if frame_raw_rle != fcs:
+                    raise SRMSecurityError(
+                        f"{label} zstd raw/RLE frame declares content_size {fcs} != actual {frame_raw_rle}."
+                    )
+            elif frame_raw_rle + n_comp_blocks * block_max < fcs:
+                raise SRMSecurityError(
+                    f"{label} zstd frame content_size {fcs} exceeds mathematical max output for {n_comp_blocks} compressed block(s)."
+                )
+        if fp.has_checksum:
+            if pos + 4 > total_len:
+                raise SRMSecurityError(f"Truncated zstd frame checksum in {label}.")
+            pos += 4
+
+    if exact_size and all_known and known_sum != max_bytes:
+        raise SRMSecurityError(f"{label} zstd frame header declares {known_sum} bytes != expected {max_bytes}.")
+    return known_sum, all_known
+
+
 def _try_parse_hex32(val: Any) -> bytes | None:
-    if not isinstance(val, str) or len(val) != 64:
+    if not isinstance(val, str) or len(val) != 64 or (not val.isascii()) or (val != val.lower()):
         return None
     try:
         out = bytes.fromhex(val)
         return out if len(out) == 32 else None
     except ValueError:
         return None
+
+
+def _try_parse_mac_digest32(val: Any) -> bytes | None:
+    if not isinstance(val, str):
+        return None
+    if val.startswith(_MAC_V4_PREFIX) and len(val) == 67:
+        return _try_parse_hex32(val[3:])
+    return _try_parse_hex32(val)
 
 
 def _write_srm2enc_streaming_fd(
@@ -801,7 +1039,7 @@ def _parse_st_header_and_len(
             raise SRMSecurityError(f"Invalid tensor shape for {k!r}.")
         n_elem = 1
         for dim in shape:
-            if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 or dim > (1 << 50):
                 raise SRMSecurityError(f"Invalid tensor dimension {dim!r} for {k!r}.")
             n_elem *= dim
             if n_elem > (1 << 50):
@@ -844,10 +1082,16 @@ def _load_st_tensors_from_buffer(
         shape = tuple(int(d) for d in entry["shape"])
         s, e = int(entry["data_offsets"][0]), int(entry["data_offsets"][1])
         if e == s:
-            tensors[k] = np.empty(shape, dtype=np_dt)
+            try:
+                tensors[k] = np.empty(shape, dtype=np_dt)
+            except (ValueError, MemoryError, OverflowError) as exc:
+                raise SRMSecurityError(f"Invalid tensor shape {shape!r} for {k!r}: {exc}") from exc
         else:
             raw_slice = buf[data_offset + s : data_offset + e]
-            arr = np.frombuffer(raw_slice, dtype=np_dt).reshape(shape).copy()
+            try:
+                arr = np.frombuffer(raw_slice, dtype=np_dt).reshape(shape).copy()
+            except (ValueError, MemoryError, OverflowError) as exc:
+                raise SRMSecurityError(f"Invalid tensor shape {shape!r} for {k!r}: {exc}") from exc
             tensors[k] = arr
     return tensors
 
@@ -866,13 +1110,24 @@ def _load_st_tensors_from_file_slice(
         s, e = int(entry["data_offsets"][0]), int(entry["data_offsets"][1])
         nb = e - s
         if nb == 0:
-            tensors[k] = np.empty(shape, dtype=np_dt)
+            try:
+                tensors[k] = np.empty(shape, dtype=np_dt)
+            except (ValueError, MemoryError, OverflowError) as exc:
+                raise SRMSecurityError(f"Invalid tensor shape {shape!r} for {k!r}: {exc}") from exc
         else:
             f.seek(data_offset + s)
-            raw = f.read(nb)
-            if len(raw) != nb:
-                raise SRMSecurityError(f"Truncated tensor payload for {k!r}.")
-            tensors[k] = np.frombuffer(raw, dtype=np_dt).reshape(shape).copy()
+            try:
+                arr = np.empty(shape, dtype=np_dt)
+            except (ValueError, MemoryError, OverflowError) as exc:
+                raise SRMSecurityError(f"Invalid tensor shape {shape!r} for {k!r}: {exc}") from exc
+            mv = memoryview(arr.reshape(-1)).cast("B")
+            pos = 0
+            while pos < nb:
+                n = f.readinto(mv[pos:])
+                if not n:
+                    raise SRMSecurityError(f"Truncated tensor payload for {k!r}.")
+                pos += n
+            tensors[k] = arr
     return tensors
 
 
@@ -889,7 +1144,7 @@ def _resolve_t12_anchor_and_h0(
         raise SRMSecurityError(f"Invalid snapshot_epoch in .srm metadata: {raw_ep!r}")
     snapshot_epoch = int(raw_ep)
 
-    mac_bytes = _try_parse_hex32(srm_mac)
+    mac_bytes = _try_parse_mac_digest32(srm_mac)
     if meta.get("keyed"):
         fs_hex = meta.get("file_salt_hex")
         if fs_hex is not None:
@@ -989,12 +1244,12 @@ def _stream_save_to_fileobj(
         }
         srm_mac: str | None = None
         if mac_key is not None:
-            srm_mac = compute_srm_v2_mac(mac_key, clean_tensors, meta_json)
+            srm_mac = compute_srm_v2_mac(mac_key, clean_tensors, meta_json, version=(3 if compat_v10 else 4))
             st_meta["srm_mac"] = srm_mac
         prefix_bytes, ordered, base_st_len, hdr_bytes = _prepare_st_plan(clean_tensors, st_meta)
 
         if not use_tier3:
-            has_t2_mac = bool(metadata.get("keyed")) and (_try_parse_hex32(srm_mac) is not None)
+            has_t2_mac = bool(metadata.get("keyed")) and (_try_parse_mac_digest32(srm_mac) is not None)
             total_written, full_base_digest = _write_st_streaming_fd(
                 f,
                 prefix_bytes,
@@ -1377,7 +1632,7 @@ def load_srm_v2(
             else:
                 tensors = _load_st_tensors_from_file_slice(f, hdr_json, 8 + hdr_len)
 
-            has_t2_mac = bool(meta.get("keyed")) and (_try_parse_hex32(st_meta.get("srm_mac")) is not None)
+            has_t2_mac = bool(meta.get("keyed")) and (_try_parse_mac_digest32(st_meta.get("srm_mac")) is not None)
             base_digest_override: bytes | None = None
             if return_envelope and not has_t2_mac:
                 base_digest_override = _hash_file_range_blake2b(f, base_st_len)
@@ -1736,23 +1991,27 @@ def decode_wal_ops(raw: bytes) -> list[dict[str, Any]]:
     return ops
 
 
+_MAX_WAL_ZSTD_WINDOW_BYTES = MAX_ZSTD_WINDOW_BYTES
+
+
 def _decompress_wal_zstd_bounded(data: bytes, max_bytes: int = _MAX_WAL_DECOMP_BYTES) -> bytes:
     if not _HAS_ZSTD:
         raise ImportError("Reading zstd-compressed WAL frames requires `zstandard>=0.22.0`.")
     cap = min(int(max_bytes), _MAX_WAL_DECOMP_BYTES)
     if cap < 0:
         raise SRMSecurityError(f"Cumulative WAL decompressed size exceeds {_MAX_WAL_TOTAL_DECOMPRESSED} byte limit.")
-    try:
-        fp = _zstd.get_frame_parameters(data)
-    except Exception as exc:
-        raise SRMSecurityError(f"Corrupted zstd header in WAL frame: {exc}") from exc
-    unknown_sz = getattr(_zstd, "CONTENTSIZE_UNKNOWN", 0xFFFFFFFFFFFFFFFF)
-    error_sz = getattr(_zstd, "CONTENTSIZE_ERROR", 0xFFFFFFFFFFFFFFFE)
-    if fp.content_size == error_sz:
-        raise SRMSecurityError("Corrupted zstd content size in WAL frame.")
-    if fp.content_size != unknown_sz and int(fp.content_size) > cap:
-        raise SRMSecurityError(f"WAL frame decompressed size exceeds {cap} byte limit.")
-    dctx = _zstd.ZstdDecompressor()
+    if len(data) == 0:
+        raise SRMSecurityError("Empty zstd payload in WAL frame.")
+    validate_zstd_frames(
+        data,
+        cap,
+        "WAL frame",
+        max_frames=256,
+        max_window_bytes=_MAX_WAL_ZSTD_WINDOW_BYTES,
+        exact_size=False,
+    )
+
+    dctx = _zstd.ZstdDecompressor(max_window_size=_MAX_WAL_ZSTD_WINDOW_BYTES)
     chunks: list[bytes] = []
     total = 0
     limit = cap + 1
@@ -2027,7 +2286,11 @@ def read_wal_frames(
     wal_bytes = valid_end - int(start_offset)
 
     if expected_tip_hash is not None:
-        if not isinstance(expected_tip_hash, str) or len(expected_tip_hash) != 64:
+        if (
+            not isinstance(expected_tip_hash, str)
+            or not expected_tip_hash.isascii()
+            or _try_parse_hex32(expected_tip_hash.lower()) is None
+        ):
             raise SRMSecurityError("Invalid expected_tip_hash: must be a 64-character hex string.")
         if not hmac.compare_digest(cur_hash.hex(), expected_tip_hash.lower()):
             raise SRMSecurityError(

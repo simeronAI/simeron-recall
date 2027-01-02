@@ -11,6 +11,7 @@ Decouples Simeron Recall's encrypted dual-plane store (`ConformalRaBitQ` + `Zero
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import hashlib
 import hmac
 import json
@@ -18,6 +19,7 @@ import math
 import os
 import pathlib
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -45,10 +47,11 @@ from .memory import (
     _encode_rabitq_wal_row,
     _rabitq_add_batch,
     _replay_wal_ops_zstd,
+    _safe_wal_add_hint,
     _validate_srm_v2_payload,
 )
 from .metadata import ColumnarMetadataStore
-from .rabitq import ConformalRaBitQ
+from .rabitq import ConformalRaBitQ, _build_haar_rotation
 from .serialization import (
     CommitReceipt,
     SRMSecurityError,
@@ -405,6 +408,20 @@ class RecallStore:
         self._auto_compact_ratio: float = 0.25
         self._shred_on_delete: bool = True
         self._loaded_srm2enc: bool = False
+        self._wal_attached: bool = False
+        self._wal_detached: bool = False
+        self._search_lock = threading.RLock()
+        self._stats_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._bg_guard = threading.Lock()
+        self._ticket_cond = threading.Condition(self._bg_guard)
+        self._next_ticket: int = 0
+        self._serving_ticket: int = 0
+        self._cancelled_tickets: set[int] = set()
+        self._bg_worker_tid: int | None = None
+        self._tls = threading.local()
+        self._closing: bool = False
+        self._bg_compact_pool: concurrent.futures.ThreadPoolExecutor | None = None
 
         self.vault: EncryptedZstdVault | None = (
             None
@@ -475,28 +492,146 @@ class RecallStore:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
-    def close(self) -> None:
-        """Zero cached key material in place, release exclusive file lock, and close the handle."""
-        if self._closed:
+    def _advance_serving_unlocked(self) -> None:
+        """Advance `_serving_ticket` past any cancelled tickets (caller MUST hold `self._ticket_cond`)."""
+        while self._serving_ticket in self._cancelled_tickets:
+            self._cancelled_tickets.remove(self._serving_ticket)
+            self._serving_ticket += 1
+
+    @contextlib.contextmanager
+    def _writer_scope(self, *, ticket: int | None = None, allow_closing: bool = False):
+        """True FIFO ticket lock serializing all writers & `compact_background()` jobs (same-thread re-entrant)."""
+        depth = getattr(self._tls, "write_depth", 0)
+        if depth > 0:
+            # Already holding a pre-close ticket on this thread: finish cleanly unless fully closed
+            if (not allow_closing) and self._closed:
+                raise RuntimeError("RecallStore is closed.")
+            self._tls.write_depth = depth + 1
+            try:
+                yield
+            finally:
+                self._tls.write_depth = depth
             return
-        self._closed = True
+
+        with self._ticket_cond:
+            if ticket is None:
+                if (not allow_closing) and (self._closed or self._closing):
+                    raise RuntimeError("RecallStore is closed.")
+                my_t = self._next_ticket
+                self._next_ticket += 1
+            else:
+                my_t = int(ticket)
+            try:
+                while self._serving_ticket != my_t:
+                    self._ticket_cond.wait()
+            except BaseException:
+                self._cancelled_tickets.add(my_t)
+                self._advance_serving_unlocked()
+                self._ticket_cond.notify_all()
+                raise
+            if (not allow_closing) and (self._closed or self._closing):
+                self._serving_ticket += 1
+                self._advance_serving_unlocked()
+                self._ticket_cond.notify_all()
+                raise RuntimeError("RecallStore is closed.")
+
+        self._tls.write_depth = 1
         try:
-            zero_bytearray(self._cached_scrypt_key)
-            self._cached_scrypt_key = None
+            yield
         finally:
-            fd = self._wal_fd
-            lk = self._wal_lock_key
-            self._wal_fd = None
-            self._wal_lock_key = None
-            if fd is not None or lk is not None:
+            self._tls.write_depth = 0
+            with self._ticket_cond:
+                self._serving_ticket += 1
+                self._advance_serving_unlocked()
+                self._ticket_cond.notify_all()
+
+    def close(self) -> None:
+        """Wait for all queued background compactions, zero cached keys, release OS lock, and close handle."""
+        on_bg_worker = (
+            self._bg_worker_tid is not None
+            and threading.get_ident() == self._bg_worker_tid
+        )
+        if (not on_bg_worker) and getattr(self._tls, "write_depth", 0) > 0:
+            raise RuntimeError(
+                "Cannot call close() re-entrantly while a write operation is in progress on the same thread."
+            )
+        if on_bg_worker:
+            # Invoked from __del__ inside the background worker itself: avoid self-join deadlock
+            with self._ticket_cond:
+                self._closing = True
+                pool = self._bg_compact_pool
+                self._bg_compact_pool = None
+                self._ticket_cond.notify_all()
+            if pool is not None:
                 try:
-                    release_exclusive_lock(fd, lk)
+                    pool.shutdown(wait=False)
+                except Exception:
+                    pass
+            with self._writer_scope(allow_closing=True):
+                if self._closed:
+                    return
+                with self._stats_lock:
+                    self._closed = True
+                    self._wal_attached = False
+                try:
+                    zero_bytearray(self._cached_scrypt_key)
+                    self._cached_scrypt_key = None
                 finally:
-                    if fd is not None:
+                    fd = self._wal_fd
+                    lk = self._wal_lock_key
+                    self._wal_fd = None
+                    self._wal_lock_key = None
+                    if fd is not None or lk is not None:
                         try:
-                            os.close(fd)
-                        except OSError:
-                            pass
+                            release_exclusive_lock(fd, lk)
+                        finally:
+                            if fd is not None:
+                                try:
+                                    os.close(fd)
+                                except OSError:
+                                    pass
+            return
+
+        with self._close_lock:
+            with self._ticket_cond:
+                if self._closed and self._bg_compact_pool is None:
+                    return
+                self._closing = True
+                pool = self._bg_compact_pool
+                self._bg_compact_pool = None
+                close_ticket = self._next_ticket
+                self._next_ticket += 1
+                self._ticket_cond.notify_all()
+            try:
+                if pool is not None:
+                    try:
+                        pool.shutdown(wait=True)
+                    except Exception:
+                        pass
+            finally:
+                with self._writer_scope(ticket=close_ticket, allow_closing=True):
+                    if self._closed:
+                        return
+                    with self._stats_lock:
+                        self._closed = True
+                        self._wal_attached = False
+                    try:
+                        zero_bytearray(self._cached_scrypt_key)
+                        self._cached_scrypt_key = None
+                    finally:
+                        fd = self._wal_fd
+                        lk = self._wal_lock_key
+                        self._wal_fd = None
+                        self._wal_lock_key = None
+                        if fd is not None or lk is not None:
+                            try:
+                                release_exclusive_lock(fd, lk)
+                            finally:
+                                if fd is not None:
+                                    try:
+                                        os.close(fd)
+                                    except OSError:
+                                        pass
 
     def __del__(self) -> None:
         try:
@@ -510,21 +645,31 @@ class RecallStore:
 
     def wal_stats(self) -> dict[str, Any]:
         """Return live write-ahead log (WAL) status, frame/byte counters, and GDPR shred state."""
-        return {
-            "wal_active": bool(self._wal_pending_frames > 0),
-            "wal_attached": bool(self._wal_fd is not None and not self._closed),
-            "wal_pending_frames": int(self._wal_pending_frames),
-            "wal_pending_bytes": int(self._wal_pending_bytes),
-            "wal_pending_ops": int(self._wal_op_count),
-            "wal_uncommitted_ops": int(len(self._pending_wal_ops)),
-            "wal_uncompacted_deletes": int(self._wal_uncompacted_deletes),
-            "gdpr_erasure_compacted": bool(self._wal_uncompacted_deletes == 0),
-            "snapshot_epoch": int(self._snapshot_epoch),
-            "tip_hash_hex": self._wal_tip_hash.hex() if self._wal_tip_hash is not None else None,
-            "file_size": int(self._wal_valid_end_offset),
-        }
+        with self._stats_lock:
+            tip = self._wal_tip_hash
+            return {
+                "wal_active": bool(self._wal_pending_frames > 0),
+                "wal_attached": bool(self._wal_attached and not self._closed),
+                "wal_pending_frames": int(self._wal_pending_frames),
+                "wal_pending_bytes": int(self._wal_pending_bytes),
+                "wal_pending_ops": int(self._wal_op_count),
+                "wal_uncommitted_ops": int(len(self._pending_wal_ops)),
+                "wal_uncompacted_deletes": int(self._wal_uncompacted_deletes),
+                "gdpr_erasure_compacted": bool(self._wal_uncompacted_deletes == 0),
+                "snapshot_epoch": int(self._snapshot_epoch),
+                "tip_hash_hex": tip.hex() if tip is not None else None,
+                "file_size": int(self._wal_valid_end_offset),
+            }
 
     def add(
+        self,
+        items: list[str] | list[tuple[str, str]],
+        metadata: list[dict[str, int | bool | str]] | None = None,
+    ) -> list[int]:
+        with self._writer_scope():
+            return self._add_unlocked(items, metadata=metadata)
+
+    def _add_unlocked(
         self,
         items: list[str] | list[tuple[str, str]],
         metadata: list[dict[str, int | bool | str]] | None = None,
@@ -556,39 +701,41 @@ class RecallStore:
 
         was_rabitq_none = self.rabitq is None
         was_calibrated = self._conformal_calibrated
-        if self.rabitq is None:
-            if self.mode == "documents":
-                mu = torch.zeros(self.key_dim, dtype=torch.float32)
-                pcs = torch.zeros((0, self.key_dim), dtype=torch.float32)
-            else:
-                k_rem = min(3, max(0, len(keys_txt) - 5))
-                mu, pcs = fit_abtt(raw_keys[: min(len(keys_txt), 20_000)], k_remove=k_rem)
-            self.rabitq = ConformalRaBitQ(
-                mu,
-                pcs,
-                d_key=self.key_dim,
-                key_bits=self.key_bits,
-                seed=self._rabitq_seed,
-                device=str(self.dev),
-                ivf_nlist=self._ivf_nlist,
-                ivf_nprobe=self._ivf_nprobe,
-                residual=(self.residual_quantization and self.mode == "documents" and self.key_bits in (1, 4)),
-            )
-        start = self.n_records
-        ivf_before = self.rabitq.ivf
-        _rabitq_add_batch(self.rabitq, raw_keys, return_anchors=False)
-        ivf_rebuilt = self.rabitq.ivf is not ivf_before
-        if self.mode == "facts" and not self._conformal_calibrated and len(keys_txt) >= 10:
-            self.rabitq.calibrate_conformal(raw_keys, start_id=start)
-            self._conformal_calibrated = True
-        if self.kbm25 is not None:
-            self.kbm25.add_batch(keys_txt)
-        if self.lexbloom is not None:
-            self.lexbloom.add_batch(keys_txt)
-        assert self.vault is not None
-        self.vault.add_batch(vals_txt)
-        self.metadata.add_batch(len(items), metadata=metadata)
-        self.n_records += len(items)
+        with self._search_lock:
+            if self.rabitq is None:
+                if self.mode == "documents":
+                    mu = torch.zeros(self.key_dim, dtype=torch.float32)
+                    pcs = torch.zeros((0, self.key_dim), dtype=torch.float32)
+                else:
+                    k_rem = min(3, max(0, len(keys_txt) - 5))
+                    mu, pcs = fit_abtt(raw_keys[: min(len(keys_txt), 20_000)], k_remove=k_rem)
+                self.rabitq = ConformalRaBitQ(
+                    mu,
+                    pcs,
+                    d_key=self.key_dim,
+                    key_bits=self.key_bits,
+                    seed=self._rabitq_seed,
+                    device=str(self.dev),
+                    ivf_nlist=self._ivf_nlist,
+                    ivf_nprobe=self._ivf_nprobe,
+                    residual=(self.residual_quantization and self.mode == "documents" and self.key_bits in (1, 4)),
+                )
+            start = self.n_records
+            ivf_before = self.rabitq.ivf
+            _rabitq_add_batch(self.rabitq, raw_keys, return_anchors=False)
+            ivf_rebuilt = self.rabitq.ivf is not ivf_before
+            if self.mode == "facts" and not self._conformal_calibrated and len(keys_txt) >= 10:
+                self.rabitq.calibrate_conformal(raw_keys, start_id=start)
+                self._conformal_calibrated = True
+            if self.kbm25 is not None:
+                self.kbm25.add_batch(keys_txt)
+            if self.lexbloom is not None:
+                self.lexbloom.add_batch(keys_txt)
+            assert self.vault is not None
+            self.vault.add_batch(vals_txt)
+            self.metadata.add_batch(len(items), metadata=metadata)
+            with self._stats_lock:
+                self.n_records += len(items)
 
         if self._wal_enabled:
             vec_codec, vec_payload = _encode_rabitq_wal_batch(
@@ -612,20 +759,21 @@ class RecallStore:
                 if (self._conformal_calibrated and not was_calibrated)
                 else None
             )
-            self._pending_wal_ops.append(
-                {
-                    "op": WAL_OP_ADD,
-                    "start_rid": start,
-                    "mode": self.mode,
-                    "vec_codec": vec_codec,
-                    "vec_payload": vec_payload,
-                    "vals_txt": list(vals_txt),
-                    "keys_txt": list(keys_txt) if keys_txt != vals_txt else None,
-                    "meta_rows": cleaned_meta,
-                    "abtt_init": abtt_init,
-                    "conformal": conf_upd,
-                }
-            )
+            with self._stats_lock:
+                self._pending_wal_ops.append(
+                    {
+                        "op": WAL_OP_ADD,
+                        "start_rid": start,
+                        "mode": self.mode,
+                        "vec_codec": vec_codec,
+                        "vec_payload": vec_payload,
+                        "vals_txt": list(vals_txt),
+                        "keys_txt": list(keys_txt) if keys_txt != vals_txt else None,
+                        "meta_rows": cleaned_meta,
+                        "abtt_init": abtt_init,
+                        "conformal": conf_upd,
+                    }
+                )
         return list(range(start, self.n_records))
 
     def add_documents(
@@ -643,6 +791,15 @@ class RecallStore:
         return self.add(chunks, metadata=chunk_meta)
 
     def update(
+        self,
+        record_id: int,
+        new_content: str | tuple[str, str],
+        metadata: dict[str, int | bool | str] | None = None,
+    ) -> None:
+        with self._writer_scope():
+            self._update_unlocked(record_id, new_content, metadata=metadata)
+
+    def _update_unlocked(
         self,
         record_id: int,
         new_content: str | tuple[str, str],
@@ -691,41 +848,46 @@ class RecallStore:
             new_emb = _encode_texts(self.embedder, [new_key], is_query=False)
             if new_emb.shape[-1] != self.key_dim:
                 raise ValueError(f"Embedder dim ({new_emb.shape[-1]}) != store key_dim ({self.key_dim}).")
-        self.vault.update(rid, new_val)
-        if should_update_routing and new_emb is not None:
-            self.rabitq.update_row(rid, new_emb)
-            if self.kbm25 is not None:
-                self.kbm25.update_row(rid, new_key)
-            if self.lexbloom is not None:
-                self.lexbloom.update_row(rid, new_key)
-        self.metadata.update_row(rid, metadata=metadata)
-        self.tombstones.discard(rid)
+        with self._search_lock:
+            self.vault.update(rid, new_val)
+            if should_update_routing and new_emb is not None:
+                self.rabitq.update_row(rid, new_emb)
+                if self.kbm25 is not None:
+                    self.kbm25.update_row(rid, new_key)
+                if self.lexbloom is not None:
+                    self.lexbloom.update_row(rid, new_key)
+            self.metadata.update_row(rid, metadata=metadata)
+            with self._stats_lock:
+                self.tombstones.discard(rid)
 
         if self._wal_enabled:
             if should_update_routing and new_emb is not None:
                 vec_codec, vec_payload = _encode_rabitq_wal_row(self.rabitq, rid, new_emb)
             else:
                 vec_codec, vec_payload = WAL_VEC_NONE, b""
-            self._pending_wal_ops.append(
-                {
-                    "op": WAL_OP_UPDATE,
-                    "rid": rid,
-                    "has_routing": bool(should_update_routing),
-                    "val_text": new_val,
-                    "key_text": new_key if new_key != new_val else None,
-                    "vec_codec": vec_codec,
-                    "vec_payload": vec_payload,
-                    "meta_row": clean_meta if clean_meta else None,
-                }
-            )
+            with self._stats_lock:
+                self._pending_wal_ops.append(
+                    {
+                        "op": WAL_OP_UPDATE,
+                        "rid": rid,
+                        "has_routing": bool(should_update_routing),
+                        "val_text": new_val,
+                        "key_text": new_key if new_key != new_val else None,
+                        "vec_codec": vec_codec,
+                        "vec_payload": vec_payload,
+                        "meta_row": clean_meta if clean_meta else None,
+                    }
+                )
 
     def rebuild_ivf(self, nlist: int | None = None, nprobe: int | None = None) -> None:
         """Build or compact the rotated-space IVF-RaBitQ cluster index without renumbering record IDs."""
-        self._require_open()
-        if self.rabitq is not None:
-            self.rabitq.rebuild_ivf(nlist=nlist, nprobe=nprobe)
-            if self._wal_enabled:
-                self._needs_compact = True
+        with self._writer_scope():
+            self._require_open()
+            if self.rabitq is not None:
+                with self._search_lock:
+                    self.rabitq.rebuild_ivf(nlist=nlist, nprobe=nprobe)
+                if self._wal_enabled:
+                    self._needs_compact = True
 
     def delete(self, record_id: int, shred: bool | None = None) -> None:
         """Erase `record_id` across all in-memory planes and queue persistence.
@@ -735,6 +897,10 @@ class RecallStore:
         `shred_on_delete=False` / `commit(shred_deletes=False)`) to append a sub-millisecond
         encrypted tombstone WAL frame (`gdpr_erasure_compacted=False` until `compact()`).
         """
+        with self._writer_scope():
+            self._delete_unlocked(record_id, shred=shred)
+
+    def _delete_unlocked(self, record_id: int, shred: bool | None = None) -> None:
         self._require_open()
         rid = int(record_id)
         if rid < 0 or rid >= self.n_records:
@@ -742,22 +908,25 @@ class RecallStore:
         if rid in self.tombstones:
             return
         assert self.vault is not None and self.rabitq is not None
-        self.vault.erase(rid)
-        self.rabitq.erase_row(rid)
-        if self.kbm25 is not None:
-            self.kbm25.erase_row(rid)
-        if self.lexbloom is not None:
-            self.lexbloom.erase_row(rid)
-        self.metadata.erase_row(rid)
-        self.tombstones.add(rid)
+        with self._search_lock:
+            self.vault.erase(rid)
+            self.rabitq.erase_row(rid)
+            if self.kbm25 is not None:
+                self.kbm25.erase_row(rid)
+            if self.lexbloom is not None:
+                self.lexbloom.erase_row(rid)
+            self.metadata.erase_row(rid)
+            with self._stats_lock:
+                self.tombstones.add(rid)
         if self._wal_enabled:
-            self._pending_wal_ops.append(
-                {
-                    "op": WAL_OP_DELETE,
-                    "rid": rid,
-                    "want_shred": shred,
-                }
-            )
+            with self._stats_lock:
+                self._pending_wal_ops.append(
+                    {
+                        "op": WAL_OP_DELETE,
+                        "rid": rid,
+                        "want_shred": shred,
+                    }
+                )
 
     def search(
         self,
@@ -770,6 +939,26 @@ class RecallStore:
         rerank_candidates: int = 16,
     ) -> list[SearchHit]:
         """Dual-plane retrieval (`RaBitQ` + keyed `LexBloom`) returning decrypted UTF-8 `SearchHit`s."""
+        with self._search_lock:
+            return self._search_unlocked(
+                query,
+                top_k=top_k,
+                k_cand=k_cand,
+                where=where,
+                reranker=reranker,
+                rerank_candidates=rerank_candidates,
+            )
+
+    def _search_unlocked(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        k_cand: int = 64,
+        where: dict[str, Any] | None = None,
+        reranker: FastReranker | None = None,
+        rerank_candidates: int = 16,
+    ) -> list[SearchHit]:
         self._require_open()
         if top_k < 0:
             raise ValueError(f"top_k must be >= 0, got {top_k}")
@@ -1108,10 +1297,16 @@ class RecallStore:
     def security_report(self) -> dict[str, Any]:
         """Return an explicit, cryptographically honest security audit of this store."""
         enc = bool(self.vault is not None and self.vault.encrypted)
+        with self._stats_lock:
+            wal_frames = int(self._wal_pending_frames)
+            wal_bytes = int(self._wal_pending_bytes)
+            wal_uncomp_del = int(self._wal_uncompacted_deletes)
+            n_rec = int(self.n_records)
+            n_tomb = len(self.tombstones)
         return {
             "backend": "zstd",
-            "n_records": self.n_records,
-            "active_records": self.n_records - len(self.tombstones),
+            "n_records": n_rec,
+            "active_records": n_rec - n_tomb,
             "payload_encrypted_at_rest": enc,
             "keyed_blind_index": bool(self._is_keyed),
             "default_file_encryption": (
@@ -1120,11 +1315,11 @@ class RecallStore:
                 else "None (zstd compressed only; pass secret_key and/or passphrase to encrypt at rest)"
             ),
             "zero_pickle_safetensors": True,
-            "wal_active": bool(self._wal_pending_frames > 0),
-            "wal_pending_frames": int(self._wal_pending_frames),
-            "wal_pending_bytes": int(self._wal_pending_bytes),
-            "wal_uncompacted_deletes": int(self._wal_uncompacted_deletes),
-            "gdpr_erasure_compacted": bool(self._wal_uncompacted_deletes == 0),
+            "wal_active": bool(wal_frames > 0),
+            "wal_pending_frames": wal_frames,
+            "wal_pending_bytes": wal_bytes,
+            "wal_uncompacted_deletes": wal_uncomp_del,
+            "gdpr_erasure_compacted": bool(wal_uncomp_del == 0),
             "threat_model": {
                 "protects_against": [
                     "plaintext scraping and raw file-theft reads across both base archive and encrypted SRMW WAL frames (when secret_key or passphrase is set)",
@@ -1158,6 +1353,15 @@ class RecallStore:
         rq_meta: dict[str, Any] | None = None
         lex_meta: dict[str, Any] | None = None
         kbm25_meta: dict[str, Any] | None = None
+
+        # Compact any pending KeyedBM25 delta under a brief search lock BEFORE spawning read-only export threads
+        if self.kbm25 is not None and (
+            self.kbm25._delta_postings
+            or self.kbm25._n_superseded > 0
+            or self.kbm25._compacted_n != self.kbm25.n_entries
+        ):
+            with self._search_lock:
+                self.kbm25.compact()
 
         if self.n_records >= 256:
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
@@ -1202,7 +1406,7 @@ class RecallStore:
         ep_val = int(self._snapshot_epoch if snapshot_epoch_override is None else snapshot_epoch_override)
         wal_anchor_val = self._wal_anchor if wal_anchor_override is None else wal_anchor_override
         meta: dict[str, Any] = {
-            "version": "1.1.0",
+            "version": "1.2.0",
             "snapshot_epoch": ep_val,
             "backend": "zstd",
             "mode": self.mode,
@@ -1236,6 +1440,52 @@ class RecallStore:
             meta["key_check"] = self._key_check
         return tensors, meta
 
+    def compact_background(
+        self,
+        *,
+        passphrase: str | bytes | None = None,
+    ) -> concurrent.futures.Future[CommitReceipt]:
+        """Run full atomic snapshot compaction on a background worker while `search()` stays non-blocking.
+
+        Returns a `concurrent.futures.Future[CommitReceipt]`. Mutations (`add`, `update`, `delete`,
+        `commit`, `save`, `save_bytes`, `close`) strictly synchronize in true FIFO ticket order with
+        queued background compactions so `CommitReceipt` and `expected_tip_hash` stay deterministic.
+        """
+        self._require_open()
+        if self._wal_detached:
+            raise BlockingIOError(
+                "Store WAL handle was detached after a concurrent lock/replace conflict; reopen the store."
+            )
+        if self._path is None:
+            raise RuntimeError("RecallStore is not bound to a file path. Open with RecallStore.open(path) or call save(path).")
+
+        with self._ticket_cond:
+            if self._closed or self._closing:
+                raise RuntimeError("RecallStore is closed.")
+            if self._bg_compact_pool is None:
+                self._bg_compact_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="simeron-compact"
+                )
+            my_ticket = self._next_ticket
+            self._next_ticket += 1
+            cancelled = [False]
+
+            def _bg_worker(t_id: int = my_ticket, cancel_flag: list[bool] = cancelled) -> CommitReceipt:
+                if cancel_flag[0]:
+                    raise RuntimeError("Background compaction submission was cancelled.")
+                self._bg_worker_tid = threading.get_ident()
+                with self._writer_scope(ticket=t_id, allow_closing=True):
+                    return self._compact_unlocked(passphrase=passphrase)
+
+            try:
+                fut = self._bg_compact_pool.submit(_bg_worker)
+            except Exception:
+                # Mark orphaned work item cancelled BEFORE rolling back tail ticket so a later pool start skips it
+                cancelled[0] = True
+                self._next_ticket -= 1
+                raise
+            return fut
+
     def compact(
         self,
         *,
@@ -1246,7 +1496,25 @@ class RecallStore:
         """Atomically rewrite the base `.srm` snapshot (incrementing `snapshot_epoch`), fold all WAL
         frames, physically shred erased bytes, and restore a pure `safetensors` / `SRM2ENC\\x01` file.
         """
+        with self._writer_scope():
+            return self._compact_unlocked(
+                passphrase=passphrase,
+                _external_before_replace=_external_before_replace,
+                _allow_passphrase_change=_allow_passphrase_change,
+            )
+
+    def _compact_unlocked(
+        self,
+        *,
+        passphrase: str | bytes | None = None,
+        _external_before_replace: Callable[[], None] | None = None,
+        _allow_passphrase_change: bool = False,
+    ) -> CommitReceipt:
         self._require_open()
+        if self._wal_detached:
+            raise BlockingIOError(
+                "Store WAL handle was detached after a concurrent lock/replace conflict; reopen the store."
+            )
         if self._path is None:
             raise RuntimeError("RecallStore is not bound to a file path. Open with RecallStore.open(path) or call save(path).")
         if self._loaded_srm2enc and self._cached_scrypt_key is None and passphrase is None:
@@ -1397,9 +1665,15 @@ class RecallStore:
                     if sys.platform != "win32":
                         st_new = os.fstat(new_fd)
                         st_cur = os.stat(p)
-                        if (st_new.st_dev, st_new.st_ino) != (st_cur.st_dev, st_cur.st_ino):
+                        new_ino = (int(st_new.st_dev), int(st_new.st_ino))
+                        if new_ino != (int(st_cur.st_dev), int(st_cur.st_ino)):
                             raise BlockingIOError(
                                 f"Store file was replaced concurrently during compact() lock re-acquisition: {p}"
+                            )
+                        expected_ino = info.get("file_inode") if info is not None else self._wal_inode
+                        if expected_ino is not None and new_ino != expected_ino:
+                            raise BlockingIOError(
+                                f"Store file inode changed unexpectedly during compact() lock re-acquisition: {p}"
                             )
                     reopened_fd = new_fd
                     self._wal_fd = new_fd
@@ -1419,6 +1693,7 @@ class RecallStore:
                     reopen_exc = exc
 
             if reopen_exc is not None:
+                self._wal_detached = True
                 if info is not None:
                     if info.get("scrypt_key") is not None:
                         if info.get("scrypt_salt") is not None:
@@ -1429,21 +1704,26 @@ class RecallStore:
                         self._cached_scrypt_salt = info["scrypt_salt"]
                         self._cached_scrypt_params = info["scrypt_params"]
                         self._loaded_srm2enc = True
-                    self._snapshot_epoch = int(info["snapshot_epoch"])
-                    if new_wal_anchor is not None:
-                        self._wal_anchor = new_wal_anchor
-                    self._file_anchor_salt = info["file_anchor_salt"]
-                    self._wal_tip_hash = info["base_h0"]
-                    self._base_file_bytes = int(info["base_end"])
-                    self._wal_valid_end_offset = int(info["file_size"])
-                    self._wal_inode = info.get("file_inode")
-                    self._wal_pending_frames = 0
-                    self._wal_pending_bytes = 0
-                    self._wal_op_count = 0
-                    self._wal_uncompacted_deletes = 0
-                    self._pending_wal_ops.clear()
-                    self._needs_format_upgrade = False
-                    self._needs_compact = False
+                    with self._stats_lock:
+                        self._wal_attached = False
+                        self._snapshot_epoch = int(info["snapshot_epoch"])
+                        if new_wal_anchor is not None:
+                            self._wal_anchor = new_wal_anchor
+                        self._file_anchor_salt = info["file_anchor_salt"]
+                        self._wal_tip_hash = info["base_h0"]
+                        self._base_file_bytes = int(info["base_end"])
+                        self._wal_valid_end_offset = int(info["file_size"])
+                        self._wal_inode = info.get("file_inode")
+                        self._wal_pending_frames = 0
+                        self._wal_pending_bytes = 0
+                        self._wal_op_count = 0
+                        self._wal_uncompacted_deletes = 0
+                        self._pending_wal_ops.clear()
+                        self._needs_format_upgrade = False
+                        self._needs_compact = False
+                else:
+                    with self._stats_lock:
+                        self._wal_attached = False
                 zero_bytearray(self._cached_scrypt_key)
                 self._cached_scrypt_key = None
                 raise reopen_exc
@@ -1466,31 +1746,38 @@ class RecallStore:
             if info["scrypt_key"] is not self._cached_scrypt_key:
                 zero_bytearray(info["scrypt_key"])
 
-        self._snapshot_epoch = int(info["snapshot_epoch"])
-        if new_wal_anchor is not None:
-            self._wal_anchor = new_wal_anchor
-        self._file_anchor_salt = info["file_anchor_salt"]
-        self._wal_tip_hash = info["base_h0"]
-        self._base_file_bytes = int(info["base_end"])
-        self._wal_valid_end_offset = int(info["file_size"])
-        self._wal_inode = (
+        new_ino = (
             _posix_inode_from_stat(os.fstat(reopened_fd))
             if reopened_fd is not None
             else info.get("file_inode")
         )
-        self._wal_pending_frames = 0
-        self._wal_pending_bytes = 0
-        self._wal_op_count = 0
-        self._wal_uncompacted_deletes = 0
-        self._pending_wal_ops.clear()
-        self._needs_format_upgrade = False
-        self._needs_compact = False
+        with self._stats_lock:
+            self._snapshot_epoch = int(info["snapshot_epoch"])
+            if new_wal_anchor is not None:
+                self._wal_anchor = new_wal_anchor
+            self._file_anchor_salt = info["file_anchor_salt"]
+            self._wal_tip_hash = info["base_h0"]
+            self._base_file_bytes = int(info["base_end"])
+            self._wal_valid_end_offset = int(info["file_size"])
+            self._wal_inode = new_ino
+            self._wal_pending_frames = 0
+            self._wal_pending_bytes = 0
+            self._wal_op_count = 0
+            self._wal_uncompacted_deletes = 0
+            self._pending_wal_ops.clear()
+            self._needs_format_upgrade = False
+            self._needs_compact = False
+            if had_fd:
+                self._wal_attached = True
+            ep_out = self._snapshot_epoch
+            tip_hex_out = self._wal_tip_hash.hex()
+            sz_out = self._wal_valid_end_offset
 
         return CommitReceipt(
-            snapshot_epoch=self._snapshot_epoch,
+            snapshot_epoch=ep_out,
             frame_seq=0,
-            tip_hash_hex=self._wal_tip_hash.hex(),
-            file_size=self._wal_valid_end_offset,
+            tip_hash_hex=tip_hex_out,
+            file_size=sz_out,
             compacted=True,
         )
 
@@ -1623,19 +1910,24 @@ class RecallStore:
                 pass
             raise
 
-        self._wal_tip_hash = next_hash
-        self._wal_valid_end_offset += len(frame_bytes)
-        self._wal_pending_frames = next_seq
-        self._wal_pending_bytes = next_wal_bytes
-        self._wal_op_count = next_ops
-        self._wal_uncompacted_deletes += len(pending_deletes)
-        self._pending_wal_ops.clear()
+        with self._stats_lock:
+            self._wal_tip_hash = next_hash
+            self._wal_valid_end_offset += len(frame_bytes)
+            self._wal_pending_frames = next_seq
+            self._wal_pending_bytes = next_wal_bytes
+            self._wal_op_count = next_ops
+            self._wal_uncompacted_deletes += len(pending_deletes)
+            self._pending_wal_ops.clear()
+            ep_out = self._snapshot_epoch
+            seq_out = self._wal_pending_frames
+            tip_hex_out = self._wal_tip_hash.hex()
+            sz_out = self._wal_valid_end_offset
 
         return CommitReceipt(
-            snapshot_epoch=self._snapshot_epoch,
-            frame_seq=self._wal_pending_frames,
-            tip_hash_hex=self._wal_tip_hash.hex(),
-            file_size=self._wal_valid_end_offset,
+            snapshot_epoch=ep_out,
+            frame_seq=seq_out,
+            tip_hash_hex=tip_hex_out,
+            file_size=sz_out,
             compacted=False,
         )
 
@@ -1644,12 +1936,17 @@ class RecallStore:
 
         Returns a `CommitReceipt` with `tip_hash_hex` for optional external anti-truncation pinning.
         """
-        self._require_open()
-        if self._path is None or self._wal_fd is None:
-            raise RuntimeError(
-                "RecallStore.commit() requires a store opened with `RecallStore.open(path)`."
-            )
-        return self._commit_with_fd(self._wal_fd, shred_deletes=shred_deletes, fsync=fsync)
+        with self._writer_scope():
+            self._require_open()
+            if self._wal_detached:
+                raise BlockingIOError(
+                    "Store WAL handle was detached after a concurrent lock/replace conflict; reopen the store."
+                )
+            if self._path is None or self._wal_fd is None:
+                raise RuntimeError(
+                    "RecallStore.commit() requires a store opened with `RecallStore.open(path)`."
+                )
+            return self._commit_with_fd(self._wal_fd, shred_deletes=shred_deletes, fsync=fsync)
 
     def save(
         self,
@@ -1661,12 +1958,34 @@ class RecallStore:
         shred_deletes: bool | None = None,
     ) -> CommitReceipt | None:
         """Save a compacted `.srm` v2 snapshot (`append=False`) or append an encrypted WAL frame (`append=True`)."""
+        with self._writer_scope():
+            return self._save_unlocked(
+                path,
+                passphrase=passphrase,
+                append=append,
+                compat_v10=compat_v10,
+                shred_deletes=shred_deletes,
+            )
+
+    def _save_unlocked(
+        self,
+        path: str | pathlib.Path,
+        passphrase: str | bytes | None = None,
+        *,
+        append: bool = False,
+        compat_v10: bool = False,
+        shred_deletes: bool | None = None,
+    ) -> CommitReceipt | None:
         self._require_open()
         p = pathlib.Path(path)
 
         if append:
             if compat_v10:
                 raise ValueError("compat_v10=True cannot be combined with append=True (SRM2ENC v0 does not support WAL).")
+            if self._wal_detached:
+                raise BlockingIOError(
+                    "Store WAL handle was detached after a concurrent lock/replace conflict; reopen the store."
+                )
             if self._wal_fd is not None:
                 if self._path is None or p.resolve() != self._path.resolve():
                     raise RuntimeError(
@@ -1716,28 +2035,32 @@ class RecallStore:
                 else:
                     self._scrypt_key_check = None
                 zero_bytearray(info.get("scrypt_key"))
-                self._path = p
-                self._wal_enabled = True
-                self._file_anchor_salt = info["file_anchor_salt"]
-                self._wal_tip_hash = info["base_h0"]
-                self._base_file_bytes = int(info["base_end"])
-                self._wal_valid_end_offset = int(info["file_size"])
-                self._wal_inode = info.get("file_inode")
-                self._wal_pending_frames = 0
-                self._wal_pending_bytes = 0
-                self._wal_op_count = 0
-                self._wal_uncompacted_deletes = 0
-                self._pending_wal_ops.clear()
-                self._needs_format_upgrade = False
-                self._needs_compact = False
-                self._loaded_srm2enc = passphrase is not None
-                self._cached_scrypt_salt = info["scrypt_salt"]
-                self._cached_scrypt_params = info["scrypt_params"]
+                with self._stats_lock:
+                    self._path = p
+                    self._wal_enabled = True
+                    self._file_anchor_salt = info["file_anchor_salt"]
+                    self._wal_tip_hash = info["base_h0"]
+                    self._base_file_bytes = int(info["base_end"])
+                    self._wal_valid_end_offset = int(info["file_size"])
+                    self._wal_inode = info.get("file_inode")
+                    self._wal_pending_frames = 0
+                    self._wal_pending_bytes = 0
+                    self._wal_op_count = 0
+                    self._wal_uncompacted_deletes = 0
+                    self._pending_wal_ops.clear()
+                    self._needs_format_upgrade = False
+                    self._needs_compact = False
+                    self._loaded_srm2enc = passphrase is not None
+                    self._cached_scrypt_salt = info["scrypt_salt"]
+                    self._cached_scrypt_params = info["scrypt_params"]
+                    ep_new = self._snapshot_epoch
+                    tip_new = self._wal_tip_hash.hex()
+                    sz_new = self._wal_valid_end_offset
                 return CommitReceipt(
-                    snapshot_epoch=self._snapshot_epoch,
+                    snapshot_epoch=ep_new,
                     frame_seq=0,
-                    tip_hash_hex=self._wal_tip_hash.hex(),
-                    file_size=self._wal_valid_end_offset,
+                    tip_hash_hex=tip_new,
+                    file_size=sz_new,
                     compacted=True,
                 )
             else:
@@ -1795,6 +2118,10 @@ class RecallStore:
 
         # Full compacted save (`append=False`)
         if self._path is not None and p.resolve() == self._path.resolve():
+            if self._wal_detached:
+                raise BlockingIOError(
+                    "Store WAL handle was detached after a concurrent lock/replace conflict; reopen the store."
+                )
             if self._wal_fd is not None:
                 if compat_v10:
                     raise RuntimeError(
@@ -1854,24 +2181,25 @@ class RecallStore:
             else:
                 self._scrypt_key_check = None
             zero_bytearray(info.get("scrypt_key"))
-            self._cached_scrypt_salt = info["scrypt_salt"]
-            self._cached_scrypt_params = info["scrypt_params"]
-            self._loaded_srm2enc = passphrase is not None
-            self._snapshot_epoch = int(info["snapshot_epoch"])
-            if new_wal_anchor is not None:
-                self._wal_anchor = new_wal_anchor
-            self._file_anchor_salt = info["file_anchor_salt"]
-            self._wal_tip_hash = info["base_h0"]
-            self._base_file_bytes = int(info["base_end"])
-            self._wal_valid_end_offset = int(info["file_size"])
-            self._wal_inode = info.get("file_inode")
-            self._wal_pending_frames = 0
-            self._wal_pending_bytes = 0
-            self._wal_op_count = 0
-            self._wal_uncompacted_deletes = 0
-            self._pending_wal_ops.clear()
-            self._needs_format_upgrade = bool(compat_v10 and passphrase is not None)
-            self._needs_compact = False
+            with self._stats_lock:
+                self._cached_scrypt_salt = info["scrypt_salt"]
+                self._cached_scrypt_params = info["scrypt_params"]
+                self._loaded_srm2enc = passphrase is not None
+                self._snapshot_epoch = int(info["snapshot_epoch"])
+                if new_wal_anchor is not None:
+                    self._wal_anchor = new_wal_anchor
+                self._file_anchor_salt = info["file_anchor_salt"]
+                self._wal_tip_hash = info["base_h0"]
+                self._base_file_bytes = int(info["base_end"])
+                self._wal_valid_end_offset = int(info["file_size"])
+                self._wal_inode = info.get("file_inode")
+                self._wal_pending_frames = 0
+                self._wal_pending_bytes = 0
+                self._wal_op_count = 0
+                self._wal_uncompacted_deletes = 0
+                self._pending_wal_ops.clear()
+                self._needs_format_upgrade = bool(compat_v10 and passphrase is not None)
+                self._needs_compact = False
             return None
 
         tensors, meta = self._export_srm_v2()
@@ -1913,16 +2241,17 @@ class RecallStore:
         return None
 
     def save_bytes(self, passphrase: str | bytes | None = None, *, compat_v10: bool = False) -> bytes:
-        self._require_open()
-        tensors, meta = self._export_srm_v2()
-        return save_srm_v2_bytes(
-            tensors=tensors,
-            metadata=meta,
-            passphrase=passphrase,
-            mac_key=self._tier2_mac_key,
-            snapshot_epoch=self._snapshot_epoch,
-            compat_v10=compat_v10,
-        )
+        with self._writer_scope():
+            self._require_open()
+            tensors, meta = self._export_srm_v2()
+            return save_srm_v2_bytes(
+                tensors=tensors,
+                metadata=meta,
+                passphrase=passphrase,
+                mac_key=self._tier2_mac_key,
+                snapshot_epoch=self._snapshot_epoch,
+                compat_v10=compat_v10,
+            )
 
     @classmethod
     def inspect(
@@ -2108,13 +2437,17 @@ class RecallStore:
                 derived = derive_secret_params(secret_key, file_salt=file_salt)
                 if not verify_key_check_tag(derived["key_check"], meta.get("key_check", "")):
                     raise SRMSecurityError("Invalid secret_key for this .srm checkpoint.")
+            elif secret_key is not None:
+                raise SRMSecurityError("This .srm file was saved unkeyed; omit secret_key when loading.")
+
+            # Authenticate Tier-2 manifest MAC & validate full schema BEFORE spawning any QR/worker pool!
+            if is_keyed:
+                assert derived is not None
                 saved_mac = env.get("srm_mac")
                 if not verify_srm_v2_mac(
                     derived["tier2_mac_key"], tensors, env.get("srm_meta_json"), saved_mac
                 ):
                     raise SRMSecurityError("Tier-2 manifest MAC verification failed: .srm file was tampered with.")
-            elif secret_key is not None:
-                raise SRMSecurityError("This .srm file was saved unkeyed; omit secret_key when loading.")
 
             _validate_srm_v2_payload(tensors, meta)
             if str(meta.get("backend", "1bit")) != "zstd":
@@ -2123,6 +2456,21 @@ class RecallStore:
                     "Use `RecallMemory.load(...)` with the matching Hugging Face LLM for `backend='1bit'` files."
                 )
 
+            dev = device or _detect_default_device()
+            saved_emb_id = str(meta.get("embedder_id") or "BAAI/bge-large-en-v1.5")
+            # Run O(1) embedder allowlist & mismatch checks BEFORE launching QR worker pool
+            if embedder is None:
+                if (not allow_arbitrary_embedder) and saved_emb_id not in SAFE_EMBEDDER_ALLOWLIST:
+                    raise SRMSecurityError(
+                        f"Refusing to auto-download untrusted embedder_id {saved_emb_id!r} from .srm header. "
+                        "Pass an explicit `embedder=...` object or `allow_arbitrary_embedder=True` if you trust this file."
+                    )
+            elif strict_embedder_check:
+                cur_id = getattr(embedder, "model_id", None)
+                if cur_id and saved_emb_id != "custom" and cur_id != saved_emb_id:
+                    raise ValueError(f"Embedder mismatch: checkpoint uses {saved_emb_id!r}, got {cur_id!r}.")
+
+            # Authenticate and decode WAL frames BEFORE spawning QR / worker pool (blocks pre-WAL QR DoS!)
             wal_enc_k, wal_imk, wal_sec_flags = derive_wal_keys(
                 scrypt_key=env.get("scrypt_key"),
                 t2_wal_enc_key=derived["wal_enc_key"] if derived is not None else None,
@@ -2144,102 +2492,135 @@ class RecallStore:
                 expected_tip_hash=expected_tip_hash,
             )
 
-            dev = device or _detect_default_device()
-            saved_emb_id = str(meta.get("embedder_id") or "BAAI/bge-large-en-v1.5")
-            if embedder is None:
-                if (not allow_arbitrary_embedder) and saved_emb_id not in SAFE_EMBEDDER_ALLOWLIST:
-                    raise SRMSecurityError(
-                        f"Refusing to auto-download untrusted embedder_id {saved_emb_id!r} from .srm header. "
-                        "Pass an explicit `embedder=...` object or `allow_arbitrary_embedder=True` if you trust this file."
-                    )
-                emb_kw_l: dict[str, Any] = {"device": dev, "truncate_dim": int(meta["key_dim"])}
-                if trust_remote_code:
-                    emb_kw_l["trust_remote_code"] = True
-                embedder = UniversalEmbedder(saved_emb_id, **emb_kw_l)
-            elif strict_embedder_check:
-                cur_id = getattr(embedder, "model_id", None)
-                if cur_id and saved_emb_id != "custom" and cur_id != saved_emb_id:
-                    raise ValueError(f"Embedder mismatch: checkpoint uses {saved_emb_id!r}, got {cur_id!r}.")
-
             rq_meta = meta.get("rabitq")
-            lex_meta = meta.get("lexbloom")
-            kbm25_meta = meta.get("kbm25")
             rq_seed = int(derived["rabitq_seed"]) if derived else int((rq_meta or {}).get("seed", 777))
-            lex_salt = (
-                bytes(derived["lexbloom_salt"])
-                if derived
-                else (bytes.fromhex(lex_meta["salt_hex"]) if (lex_meta and "salt_hex" in lex_meta) else None)
-            )
-            kbm25_salt = (
-                hashlib.blake2b(bytes(derived["lexbloom_salt"]) + b":kbm25", digest_size=32).digest()
-                if derived
-                else None
-            )
-            meta_salt = bytes(derived["meta_salt"]) if derived else None
-            vmeta = meta["vault"]
-            vkey = bytes(derived["vault_aead_key"]) if derived else None
-            detected_lex_mode = "bm25" if kbm25_meta is not None else ("bloom" if lex_meta is not None else str(meta.get("lexical_mode", "bloom")))
-            if detected_lex_mode not in ("bm25", "bloom"):
-                detected_lex_mode = "bm25"
-            if rq_meta is not None:
-                is_res_fmt = str(rq_meta.get("format", "")) == "exrabitq"
-            else:
-                is_res_fmt = bool(meta.get("residual_quantization", detected_lex_mode == "bm25"))
+            load_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="simeron-load")
+            q_future: concurrent.futures.Future[tuple[np.ndarray, np.ndarray]] | None = None
+            try:
+                if rq_meta is not None:
+                    q_future = load_pool.submit(_build_haar_rotation, int(rq_meta["d_key"]), int(rq_seed))
 
-            obj = cls(
-                embedder=embedder,
-                key_dim=int(meta["key_dim"]),
-                mode=str(meta["mode"]),
-                key_bits=int(meta.get("key_bits") or (rq_meta or {}).get("key_bits", 4)),
-                lexbloom_bits=int((lex_meta or {}).get("n_bits", meta.get("lexbloom_bits", 1024))),
-                zstd_block_size=int(vmeta["block_size"]),
-                zstd_level=int(vmeta.get("zstd_level", 9)),
-                device=dev,
-                rabitq_seed=rq_seed,
-                lexbloom_salt=lex_salt,
-                secret_key=secret_key,
-                embedder_id=saved_emb_id,
-                two_tier=bool(meta.get("two_tier", str(meta["mode"]) == "facts")),
-                lexical_mode=detected_lex_mode,
-                residual_quantization=is_res_fmt,
-                ivf_nlist=int(meta["ivf_nlist"]) if meta.get("ivf_nlist") is not None else None,
-                ivf_nprobe=int(meta["ivf_nprobe"]) if meta.get("ivf_nprobe") is not None else None,
-                _skip_vault_init=True,
-                _file_salt=file_salt,
-            )
-            obj._is_keyed = is_keyed
-            obj._file_salt = file_salt
-            obj._key_check = meta.get("key_check")
-            obj._tier2_mac_key = bytes(derived["tier2_mac_key"]) if derived else None
-            obj._wal_t2_enc_key = bytes(derived["wal_enc_key"]) if derived else None
-            obj._wal_t2_inner_mac_key = bytes(derived["wal_inner_mac_key"]) if derived else None
-            obj.vault = EncryptedZstdVault.from_tensors(tensors, vmeta, aead_key=vkey)
-            obj.rabitq = ConformalRaBitQ.from_tensors(tensors, rq_meta, device=dev, seed_override=rq_seed) if rq_meta else None
-            if kbm25_meta is not None:
-                obj.kbm25 = KeyedBM25.from_tensors(tensors, kbm25_meta, key_salt=kbm25_salt, device=dev)
-                obj.lexbloom = None
-            elif lex_meta is not None and ("lexbloom.bitsliced_zstd" in tensors or "lexbloom.packed" in tensors):
-                obj.lexbloom = ZeroPlaintextLexBloom.from_tensors(
-                    tensors, lex_meta, device=dev, salt_override=lex_salt, n_records=int(meta["n_records"])
+                if embedder is None:
+                    emb_kw_l: dict[str, Any] = {"device": dev, "truncate_dim": int(meta["key_dim"])}
+                    if trust_remote_code:
+                        emb_kw_l["trust_remote_code"] = True
+                    embedder = UniversalEmbedder(saved_emb_id, **emb_kw_l)
+
+                lex_meta = meta.get("lexbloom")
+                kbm25_meta = meta.get("kbm25")
+                lex_salt = (
+                    bytes(derived["lexbloom_salt"])
+                    if derived
+                    else (bytes.fromhex(lex_meta["salt_hex"]) if (lex_meta and "salt_hex" in lex_meta) else None)
                 )
-                obj.kbm25 = None
-            elif str(meta["mode"]) == "documents":
-                if detected_lex_mode == "bm25":
-                    obj.kbm25 = KeyedBM25(key_salt=kbm25_salt, device=dev)
-                    obj.lexbloom = None
+                kbm25_salt = (
+                    hashlib.blake2b(bytes(derived["lexbloom_salt"]) + b":kbm25", digest_size=32).digest()
+                    if derived
+                    else None
+                )
+                meta_salt = bytes(derived["meta_salt"]) if derived else None
+                vmeta = meta["vault"]
+                vkey = bytes(derived["vault_aead_key"]) if derived else None
+                detected_lex_mode = "bm25" if kbm25_meta is not None else ("bloom" if lex_meta is not None else str(meta.get("lexical_mode", "bloom")))
+                if detected_lex_mode not in ("bm25", "bloom"):
+                    detected_lex_mode = "bm25"
+                if rq_meta is not None:
+                    is_res_fmt = str(rq_meta.get("format", "")) == "exrabitq"
                 else:
-                    obj.lexbloom = ZeroPlaintextLexBloom(
-                        n_bits=obj.lexbloom_bits,
-                        salt=lex_salt if lex_salt is not None else b"simeron-lexbloom-v4",
+                    is_res_fmt = bool(meta.get("residual_quantization", detected_lex_mode == "bm25"))
+
+                obj = cls(
+                    embedder=embedder,
+                    key_dim=int(meta["key_dim"]),
+                    mode=str(meta["mode"]),
+                    key_bits=int(meta.get("key_bits") or (rq_meta or {}).get("key_bits", 4)),
+                    lexbloom_bits=int((lex_meta or {}).get("n_bits", meta.get("lexbloom_bits", 1024))),
+                    zstd_block_size=int(vmeta["block_size"]),
+                    zstd_level=int(vmeta.get("zstd_level", 9)),
+                    device=dev,
+                    rabitq_seed=rq_seed,
+                    lexbloom_salt=lex_salt,
+                    secret_key=secret_key,
+                    embedder_id=saved_emb_id,
+                    two_tier=bool(meta.get("two_tier", str(meta["mode"]) == "facts")),
+                    lexical_mode=detected_lex_mode,
+                    residual_quantization=is_res_fmt,
+                    ivf_nlist=int(meta["ivf_nlist"]) if meta.get("ivf_nlist") is not None else None,
+                    ivf_nprobe=int(meta["ivf_nprobe"]) if meta.get("ivf_nprobe") is not None else None,
+                    _skip_vault_init=True,
+                    _file_salt=file_salt,
+                )
+                obj._is_keyed = is_keyed
+                obj._file_salt = file_salt
+                obj._key_check = meta.get("key_check")
+                obj._tier2_mac_key = bytes(derived["tier2_mac_key"]) if derived else None
+                obj._wal_t2_enc_key = bytes(derived["wal_enc_key"]) if derived else None
+                obj._wal_t2_inner_mac_key = bytes(derived["wal_inner_mac_key"]) if derived else None
+
+                wal_add_hint = _safe_wal_add_hint(
+                    wal_res.ops, int(meta["n_records"]), int(meta["key_dim"]), rq_meta=rq_meta
+                )
+                f_vault = load_pool.submit(EncryptedZstdVault.from_tensors, tensors, vmeta, vkey)
+                f_lex: concurrent.futures.Future[Any] | None = None
+                if kbm25_meta is not None:
+                    f_lex = load_pool.submit(KeyedBM25.from_tensors, tensors, kbm25_meta, kbm25_salt, device=dev)
+                elif lex_meta is not None and ("lexbloom.bitsliced_zstd" in tensors or "lexbloom.packed" in tensors):
+                    f_lex = load_pool.submit(
+                        ZeroPlaintextLexBloom.from_tensors,
+                        tensors,
+                        lex_meta,
                         device=dev,
+                        salt_override=lex_salt,
+                        n_records=int(meta["n_records"]),
                     )
+                f_meta = load_pool.submit(
+                    ColumnarMetadataStore.from_tensors,
+                    tensors,
+                    meta.get("metadata_cols", []),
+                    n_records=int(meta["n_records"]),
+                    str_salt=meta_salt,
+                )
+
+                obj.rabitq = (
+                    ConformalRaBitQ.from_tensors(
+                        tensors,
+                        rq_meta,
+                        device=dev,
+                        seed_override=rq_seed,
+                        Q_future=q_future,
+                        extra_capacity=wal_add_hint,
+                        ivf_nlist=obj._ivf_nlist,
+                        ivf_nprobe=obj._ivf_nprobe,
+                    )
+                    if rq_meta
+                    else None
+                )
+                obj.vault = f_vault.result()
+                if kbm25_meta is not None:
+                    assert f_lex is not None
+                    obj.kbm25 = f_lex.result()
+                    obj.lexbloom = None
+                elif lex_meta is not None and ("lexbloom.bitsliced_zstd" in tensors or "lexbloom.packed" in tensors):
+                    assert f_lex is not None
+                    obj.lexbloom = f_lex.result()
                     obj.kbm25 = None
-            obj.n_records = int(meta["n_records"])
-            obj._conformal_calibrated = bool(obj.rabitq is not None and obj.n_records >= 10)
-            obj.tombstones = set(int(x) for x in tensors["tombstones"].tolist()) if "tombstones" in tensors else set()
-            obj.metadata = ColumnarMetadataStore.from_tensors(
-                tensors, meta.get("metadata_cols", []), n_records=obj.n_records, str_salt=meta_salt
-            )
+                elif str(meta["mode"]) == "documents":
+                    if detected_lex_mode == "bm25":
+                        obj.kbm25 = KeyedBM25(key_salt=kbm25_salt, device=dev)
+                        obj.lexbloom = None
+                    else:
+                        obj.lexbloom = ZeroPlaintextLexBloom(
+                            n_bits=obj.lexbloom_bits,
+                            salt=lex_salt if lex_salt is not None else b"simeron-lexbloom-v4",
+                            device=dev,
+                        )
+                        obj.kbm25 = None
+                obj.n_records = int(meta["n_records"])
+                obj._conformal_calibrated = bool(obj.rabitq is not None and obj.n_records >= 10)
+                obj.tombstones = set(int(x) for x in tensors["tombstones"].tolist()) if "tombstones" in tensors else set()
+                obj.metadata = f_meta.result()
+            finally:
+                load_pool.shutdown(wait=True)
 
             # Replay authenticated WAL operations onto the base archive
             if wal_res.ops:
@@ -2345,22 +2726,167 @@ class RecallStore:
         fd: int | None = None
         lock_key: pathlib.Path | None = None
         if not p.exists():
-            try:
-                fd = os.open(str(p), os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
-                created_new = True
-            except FileExistsError:
-                created_new = False
+            if expected_tip_hash is not None:
+                raise SRMSecurityError(
+                    "Cannot open a brand-new .srm file with expected_tip_hash set (expected an existing file)."
+                )
+            if sys.platform != "win32":
+                # Stage into a private 0o600 temp file, initialize & lock BEFORE atomic os.link(tmp, p)
+                # so no concurrent caller can ever observe a 0-byte file or win the lock ahead of the creator!
+                import tempfile as _tempfile
+
+                tmp_fd_c, tmp_name_c = _tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.init.", suffix=".tmp")
+                info_new: dict[str, Any] | None = None
+                obj_new: RecallStore | None = None
+                fd_owned_new = False
+                linked_p = False
+                try:
+                    try:
+                        os.chmod(tmp_name_c, 0o600)
+                    except OSError:
+                        pass
+                    lock_key = acquire_exclusive_lock(tmp_fd_c, p)
+                    obj_new = cls(
+                        embedder=embedder,
+                        key_dim=key_dim,
+                        mode=mode,
+                        key_bits=key_bits,
+                        device=device,
+                        secret_key=secret_key,
+                        embedder_id=embedder_id,
+                        truncate_dim=truncate_dim,
+                        trust_remote_code=trust_remote_code,
+                        **kwargs,
+                    )
+                    tensors, meta = obj_new._export_srm_v2()
+                    dup_fd = os.dup(tmp_fd_c)
+                    with os.fdopen(dup_fd, "wb") as f_init:
+                        info_new = _stream_save_to_fileobj(
+                            f_init,
+                            tensors=tensors,
+                            metadata=meta,
+                            passphrase=passphrase,
+                            mac_key=obj_new._tier2_mac_key,
+                            snapshot_epoch=obj_new._snapshot_epoch,
+                            keep_scrypt_key=True,
+                        )
+                        f_init.flush()
+                        os.fsync(tmp_fd_c)
+                    try:
+                        os.link(tmp_name_c, str(p))
+                        linked_p = True
+                    except FileExistsError:
+                        # Another process published p first: clean up staging file & fall through to existing-file open
+                        zero_bytearray(info_new.get("scrypt_key") if info_new is not None else None)
+                        obj_new.close()
+                        release_exclusive_lock(tmp_fd_c, lock_key)
+                        os.close(tmp_fd_c)
+                        try:
+                            os.unlink(tmp_name_c)
+                        except OSError:
+                            pass
+                        tmp_fd_c = -1
+                        lock_key = None
+                        created_new = False
+                    except OSError as link_exc:
+                        import errno as _errno
+
+                        if link_exc.errno not in (
+                            _errno.EPERM,
+                            _errno.ENOTSUP,
+                            getattr(_errno, "EOPNOTSUPP", _errno.ENOTSUP),
+                            _errno.EXDEV,
+                        ):
+                            raise
+                        # Non-hardlink filesystems (exFAT/FAT32/some FUSE/SMB): fallback to O_CREAT|O_EXCL copy
+                        zero_bytearray(info_new.get("scrypt_key") if info_new is not None else None)
+                        obj_new.close()
+                        release_exclusive_lock(tmp_fd_c, lock_key)
+                        os.close(tmp_fd_c)
+                        try:
+                            os.unlink(tmp_name_c)
+                        except OSError:
+                            pass
+                        tmp_fd_c = -1
+                        lock_key = None
+                        try:
+                            fd = os.open(str(p), os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
+                            created_new = True
+                        except FileExistsError:
+                            created_new = False
+                    else:
+                        try:
+                            os.unlink(tmp_name_c)
+                        except OSError:
+                            pass
+                        _fsync_dir(p.parent)
+                        obj_new._path = p
+                        obj_new._wal_enabled = True
+                        obj_new._file_anchor_salt = info_new["file_anchor_salt"]
+                        obj_new._wal_tip_hash = info_new["base_h0"]
+                        obj_new._base_file_bytes = int(info_new["base_end"])
+                        obj_new._wal_valid_end_offset = int(info_new["file_size"])
+                        obj_new._wal_inode = _posix_inode_from_stat(os.fstat(tmp_fd_c))
+                        obj_new._wal_pending_frames = 0
+                        obj_new._wal_pending_bytes = 0
+                        obj_new._wal_op_count = 0
+                        obj_new._wal_uncompacted_deletes = 0
+                        obj_new._loaded_srm2enc = passphrase is not None
+                        obj_new._cached_scrypt_key = info_new["scrypt_key"]
+                        obj_new._cached_scrypt_salt = info_new["scrypt_salt"]
+                        obj_new._cached_scrypt_params = info_new["scrypt_params"]
+                        if info_new.get("scrypt_key") is not None and info_new.get("scrypt_salt") is not None:
+                            obj_new._scrypt_key_check = _compute_scrypt_key_check(
+                                info_new["scrypt_key"], info_new["scrypt_salt"]
+                            )
+                        else:
+                            obj_new._scrypt_key_check = None
+                        obj_new._auto_compact_ops = int(auto_compact_ops)
+                        obj_new._auto_compact_ratio = float(auto_compact_ratio)
+                        obj_new._shred_on_delete = bool(shred_on_delete)
+                        obj_new._wal_fd = tmp_fd_c
+                        obj_new._wal_lock_key = lock_key
+                        obj_new._wal_attached = True
+                        fd_owned_new = True
+                        return obj_new
+                except Exception:
+                    if info_new is not None:
+                        zero_bytearray(info_new.get("scrypt_key"))
+                    if obj_new is not None:
+                        obj_new.close()
+                    if not fd_owned_new:
+                        if linked_p:
+                            try:
+                                os.unlink(p)
+                            except OSError:
+                                pass
+                        try:
+                            os.unlink(tmp_name_c)
+                        except OSError:
+                            pass
+                        try:
+                            if lock_key is not None and tmp_fd_c >= 0:
+                                release_exclusive_lock(tmp_fd_c, lock_key)
+                        finally:
+                            if tmp_fd_c >= 0:
+                                try:
+                                    os.close(tmp_fd_c)
+                                except OSError:
+                                    pass
+                    raise
+            else:
+                try:
+                    fd = os.open(str(p), os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
+                    created_new = True
+                except FileExistsError:
+                    created_new = False
 
         if created_new:
             assert fd is not None
-            info_new: dict[str, Any] | None = None
-            obj_new: RecallStore | None = None
+            info_new = None
+            obj_new = None
             fd_owned_new = False
             try:
-                if expected_tip_hash is not None:
-                    raise SRMSecurityError(
-                        "Cannot open a brand-new .srm file with expected_tip_hash set (expected an existing file)."
-                    )
                 lock_key = acquire_exclusive_lock(fd, p)
                 obj_new = cls(
                     embedder=embedder,
@@ -2416,6 +2942,7 @@ class RecallStore:
                 obj_new._shred_on_delete = bool(shred_on_delete)
                 obj_new._wal_fd = fd
                 obj_new._wal_lock_key = lock_key
+                obj_new._wal_attached = True
                 fd_owned_new = True
                 return obj_new
             except Exception:
@@ -2424,6 +2951,7 @@ class RecallStore:
                 if obj_new is not None:
                     obj_new.close()
                 if not fd_owned_new:
+                    had_lock = lock_key is not None
                     try:
                         if lock_key is not None:
                             release_exclusive_lock(fd, lock_key)
@@ -2432,10 +2960,11 @@ class RecallStore:
                             os.close(fd)
                         except OSError:
                             pass
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
+                    if had_lock:
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
                 raise
 
         # Open existing `.srm` file exclusively (on POSIX, verify path inode matches locked fd)
@@ -2497,6 +3026,7 @@ class RecallStore:
             obj_ex._shred_on_delete = bool(shred_on_delete)
             obj_ex._wal_fd = fd
             obj_ex._wal_lock_key = lock_key
+            obj_ex._wal_attached = True
             fd_owned_by_obj = True
             return obj_ex
         except Exception:
