@@ -2637,3 +2637,153 @@ def test_v12_r2_ivf_params_erased_wal_auto_ivf_and_pre_qr_dos_blocked(
     re_path = RecallStore.load(p_path, embedder=emb, device="cpu")
     assert re_path.n_records == 2
     assert any("metrics" in h.text for h in re_path.search("metrics summary", top_k=2))
+
+
+def test_v12_win32_close_before_link_fresh_open_races_and_fallbacks(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify the Windows close-before-link atomic fresh open() path across ALL 4 races/fallbacks:
+    1. 6-thread barrier race on brand-new path -> 1 clean winner, 5 BlockingIOError, 0 leftover .tmp files.
+    2. os.link FileExistsError (external process published first) -> cleanly loads existing file.
+    3. os.link OSError(EPERM) (FAT32/exFAT fallback) -> process lock still serializes 6-thread race cleanly.
+    4. External mutation in gap between os.link and OS lock -> SHA-256 mismatch triggers clean reload!
+    """
+    import errno as _errno
+    import threading as _th
+    import simeron_recall.store as _st_mod
+
+    monkeypatch.setattr(_st_mod, "_PREFER_CLOSE_BEFORE_LINK", True)
+    emb = _make_tok_embedder(dim=64)
+
+    # 1. 6-thread concurrent fresh open()
+    p1 = tmp_path / "win_race_1.srm"
+    bar1 = _th.Barrier(6)
+    winners1: list[RecallStore] = []
+    block1: list[Exception] = []
+    other1: list[Exception] = []
+    mu1 = _th.Lock()
+
+    def _w1() -> None:
+        bar1.wait(timeout=5.0)
+        try:
+            st = RecallStore.open(p1, embedder=emb, key_dim=64, device="cpu", secret_key=SEC_KEY)
+            with mu1:
+                winners1.append(st)
+        except BlockingIOError as exc:
+            with mu1:
+                block1.append(exc)
+        except Exception as exc:
+            with mu1:
+                other1.append(exc)
+
+    ts1 = [_th.Thread(target=_w1) for _ in range(6)]
+    for t in ts1:
+        t.start()
+    for t in ts1:
+        t.join(timeout=15.0)
+    try:
+        assert not other1, f"Unexpected errors in close-before-link race: {other1}"
+        assert len(winners1) == 1 and len(block1) == 5
+        winners1[0].add(["Win race winner doc"])
+        rec1 = winners1[0].commit(fsync=False)
+    finally:
+        for w in winners1:
+            w.close()
+    assert not list(tmp_path.glob("*.init.*.tmp"))
+    re1 = RecallStore.load(p1, embedder=emb, device="cpu", secret_key=SEC_KEY, expected_tip_hash=rec1.tip_hash_hex)
+    assert re1.n_records == 1
+
+    # 2. External process wins os.link -> FileExistsError -> falls through to existing-file open
+    p2 = tmp_path / "win_race_exists.srm"
+    seed_st = RecallStore(embedder=emb, key_dim=64, device="cpu", secret_key=SEC_KEY)
+    seed_st.add(["External pre-published doc"])
+    seed_bytes = seed_st.save_bytes()
+    real_link = os.link
+
+    def _link_file_exists(src: str, dst: str) -> None:
+        if pathlib.Path(dst) == p2:
+            p2.write_bytes(seed_bytes)
+            raise FileExistsError("simulated concurrent publisher")
+        real_link(src, dst)
+
+    monkeypatch.setattr(os, "link", _link_file_exists)
+    with RecallStore.open(p2, embedder=emb, key_dim=64, device="cpu", secret_key=SEC_KEY) as st2:
+        assert st2.n_records == 1
+        assert "External pre-published doc" in st2.search("External pre-published", top_k=1)[0].text
+    assert not list(tmp_path.glob("*.init.*.tmp"))
+
+    # 3. Non-hardlink filesystem fallback (OSError EPERM) -> 6-thread barrier still yields 1 winner + 5 BlockingIOError
+    p3 = tmp_path / "win_fat32_fallback.srm"
+
+    def _link_eperm(src: str, dst: str) -> None:
+        if pathlib.Path(dst) == p3:
+            raise PermissionError(_errno.EPERM, "hardlinks unsupported on FAT32")
+        real_link(src, dst)
+
+    monkeypatch.setattr(os, "link", _link_eperm)
+    bar3 = _th.Barrier(6)
+    winners3: list[RecallStore] = []
+    block3: list[Exception] = []
+    other3: list[Exception] = []
+    mu3 = _th.Lock()
+
+    def _w3() -> None:
+        bar3.wait(timeout=5.0)
+        try:
+            st = RecallStore.open(p3, embedder=emb, key_dim=64, device="cpu", secret_key=SEC_KEY)
+            with mu3:
+                winners3.append(st)
+        except BlockingIOError as exc:
+            with mu3:
+                block3.append(exc)
+        except Exception as exc:
+            with mu3:
+                other3.append(exc)
+
+    ts3 = [_th.Thread(target=_w3) for _ in range(6)]
+    for t in ts3:
+        t.start()
+    for t in ts3:
+        t.join(timeout=15.0)
+    try:
+        assert not other3, f"Unexpected errors in FAT32 fallback race: {other3}"
+        assert len(winners3) == 1 and len(block3) == 5
+        winners3[0].add(["FAT32 doc"])
+        rec3 = winners3[0].commit(fsync=False)
+    finally:
+        for w in winners3:
+            w.close()
+    assert not list(tmp_path.glob("*.init.*.tmp"))
+    re3 = RecallStore.load(p3, embedder=emb, device="cpu", secret_key=SEC_KEY, expected_tip_hash=rec3.tip_hash_hex)
+    assert re3.n_records == 1
+
+    # 4. External mutation in gap between os.link and reacquire_os_lock -> SHA-256 mismatch forces clean reload
+    p4 = tmp_path / "win_gap_mutation.srm"
+    monkeypatch.setattr(os, "link", real_link)
+    real_reacq = _st_mod.reacquire_os_lock
+    mutated_once = False
+
+    def _reacq_after_external_commit(fd_arg: int, path_arg: pathlib.Path) -> None:
+        nonlocal mutated_once
+        if path_arg == p4 and not mutated_once:
+            mutated_once = True
+            # Simulate an external OS process overwriting p4 with a committed doc before we lock
+            ext = RecallStore(embedder=emb, key_dim=64, device="cpu", secret_key=SEC_KEY)
+            ext.add(["Committed by external process in gap"])
+            data = ext.save_bytes()
+            os.ftruncate(fd_arg, 0)
+            os.lseek(fd_arg, 0, os.SEEK_SET)
+            os.write(fd_arg, data)
+            os.fsync(fd_arg)
+        real_reacq(fd_arg, path_arg)
+
+    monkeypatch.setattr(_st_mod, "reacquire_os_lock", _reacq_after_external_commit)
+    with RecallStore.open(p4, embedder=emb, key_dim=64, device="cpu", secret_key=SEC_KEY) as st4:
+        assert mutated_once is True
+        assert st4.n_records == 1
+        assert "external process in gap" in st4.search("external process gap", top_k=1)[0].text
+        st4.add(["Second doc after reload"])
+        rec4 = st4.commit(fsync=False)
+    re4 = RecallStore.load(p4, embedder=emb, device="cpu", secret_key=SEC_KEY, expected_tip_hash=rec4.tip_hash_hex)
+    assert re4.n_records == 2
+

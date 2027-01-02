@@ -67,6 +67,7 @@ from .serialization import (
     _fsync_dir,
     _stream_save_to_fileobj,
     acquire_exclusive_lock,
+    acquire_process_lock,
     build_wal_frame,
     derive_secret_params,
     derive_wal_keys,
@@ -85,6 +86,33 @@ from .zstd_store import EncryptedZstdVault
 
 _MAX_HTTP_RESPONSE_BYTES = 10 * 1024 * 1024
 _O_BINARY = getattr(os, "O_BINARY", 0)
+_PREFER_CLOSE_BEFORE_LINK = sys.platform == "win32"
+
+
+def _sha256_fd(fd: int) -> bytes:
+    """Compute SHA-256 of the full contents of file descriptor `fd` from offset 0."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    h = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        h.update(chunk)
+    return h.digest()
+
+
+def _is_unsupported_hardlink_error(exc: OSError) -> bool:
+    import errno as _errno
+
+    winerr = getattr(exc, "winerror", None)
+    if winerr in (1, 5, 17, 50):  # INVALID_FUNCTION, ACCESS_DENIED, NOT_SAME_DEVICE, NOT_SUPPORTED
+        return True
+    return exc.errno in (
+        _errno.EPERM,
+        _errno.ENOTSUP,
+        getattr(_errno, "EOPNOTSUPP", _errno.ENOTSUP),
+        _errno.EXDEV,
+    )
 
 
 def _compute_scrypt_key_check(scrypt_key: bytes | bytearray, salt: bytes) -> bytes:
@@ -2723,6 +2751,7 @@ class RecallStore:
 
         # Atomic exclusive creation if the file does not exist yet
         created_new = False
+        prelocked_existing = False
         fd: int | None = None
         lock_key: pathlib.Path | None = None
         if not p.exists():
@@ -2730,11 +2759,11 @@ class RecallStore:
                 raise SRMSecurityError(
                     "Cannot open a brand-new .srm file with expected_tip_hash set (expected an existing file)."
                 )
-            if sys.platform != "win32":
-                # Stage into a private 0o600 temp file, initialize & lock BEFORE atomic os.link(tmp, p)
-                # so no concurrent caller can ever observe a 0-byte file or win the lock ahead of the creator!
-                import tempfile as _tempfile
+            import tempfile as _tempfile
 
+            if not _PREFER_CLOSE_BEFORE_LINK:
+                # POSIX path: stage into a private 0o600 temp file, initialize & lock BEFORE atomic
+                # os.link(tmp, p) so no concurrent caller can ever observe a 0-byte file or win the lock first.
                 tmp_fd_c, tmp_name_c = _tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.init.", suffix=".tmp")
                 info_new: dict[str, Any] | None = None
                 obj_new: RecallStore | None = None
@@ -2789,30 +2818,25 @@ class RecallStore:
                         lock_key = None
                         created_new = False
                     except OSError as link_exc:
-                        import errno as _errno
-
-                        if link_exc.errno not in (
-                            _errno.EPERM,
-                            _errno.ENOTSUP,
-                            getattr(_errno, "EOPNOTSUPP", _errno.ENOTSUP),
-                            _errno.EXDEV,
-                        ):
+                        if not _is_unsupported_hardlink_error(link_exc):
                             raise
-                        # Non-hardlink filesystems (exFAT/FAT32/some FUSE/SMB): fallback to O_CREAT|O_EXCL copy
+                        # Non-hardlink filesystems (exFAT/FAT32/some FUSE/SMB): fallback to O_CREAT|O_EXCL
+                        # while holding the process-local lock so sibling threads cannot race on a 0-byte file.
                         zero_bytearray(info_new.get("scrypt_key") if info_new is not None else None)
                         obj_new.close()
-                        release_exclusive_lock(tmp_fd_c, lock_key)
+                        release_exclusive_lock(tmp_fd_c, lock_key, keep_process_lock=True)
                         os.close(tmp_fd_c)
                         try:
                             os.unlink(tmp_name_c)
                         except OSError:
                             pass
                         tmp_fd_c = -1
-                        lock_key = None
                         try:
                             fd = os.open(str(p), os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
                             created_new = True
                         except FileExistsError:
+                            release_exclusive_lock(None, lock_key)
+                            lock_key = None
                             created_new = False
                     else:
                         try:
@@ -2865,8 +2889,8 @@ class RecallStore:
                         except OSError:
                             pass
                         try:
-                            if lock_key is not None and tmp_fd_c >= 0:
-                                release_exclusive_lock(tmp_fd_c, lock_key)
+                            if lock_key is not None:
+                                release_exclusive_lock(tmp_fd_c if tmp_fd_c >= 0 else None, lock_key)
                         finally:
                             if tmp_fd_c >= 0:
                                 try:
@@ -2875,19 +2899,185 @@ class RecallStore:
                                     pass
                     raise
             else:
+                # Windows path: acquire the in-process lock BEFORE creating anything, stage the complete
+                # `.srm` file into a private temp file, close the staging handle so unlink(tmp) never hits
+                # ERROR_SHARING_VIOLATION, atomically publish via os.link(tmp, p), then open & lock `p` and
+                # verify SHA-256 parity against the bytes we published before reusing `obj_new`.
+                lock_key = acquire_process_lock(p)
+                tmp_fd_c = -1
+                tmp_name_c: str | None = None
+                info_new = None
+                obj_new = None
+                fd_owned_new = False
+                os_locked_p = False
                 try:
-                    fd = os.open(str(p), os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
-                    created_new = True
-                except FileExistsError:
-                    created_new = False
+                    tmp_fd_c, tmp_name_c = _tempfile.mkstemp(
+                        dir=str(p.parent), prefix=f".{p.name}.init.", suffix=".tmp"
+                    )
+                    try:
+                        os.chmod(tmp_name_c, 0o600)
+                    except OSError:
+                        pass
+                    obj_new = cls(
+                        embedder=embedder,
+                        key_dim=key_dim,
+                        mode=mode,
+                        key_bits=key_bits,
+                        device=device,
+                        secret_key=secret_key,
+                        embedder_id=embedder_id,
+                        truncate_dim=truncate_dim,
+                        trust_remote_code=trust_remote_code,
+                        **kwargs,
+                    )
+                    tensors, meta = obj_new._export_srm_v2()
+                    dup_fd = os.dup(tmp_fd_c)
+                    with os.fdopen(dup_fd, "wb") as f_init:
+                        info_new = _stream_save_to_fileobj(
+                            f_init,
+                            tensors=tensors,
+                            metadata=meta,
+                            passphrase=passphrase,
+                            mac_key=obj_new._tier2_mac_key,
+                            snapshot_epoch=obj_new._snapshot_epoch,
+                            keep_scrypt_key=True,
+                        )
+                        f_init.flush()
+                        os.fsync(tmp_fd_c)
+                    init_digest = _sha256_fd(tmp_fd_c)
+                    os.close(tmp_fd_c)
+                    tmp_fd_c = -1
+
+                    try:
+                        os.link(tmp_name_c, str(p))
+                    except FileExistsError:
+                        # Another process published `p` first: discard staging file and open existing `p`.
+                        zero_bytearray(info_new.get("scrypt_key") if info_new is not None else None)
+                        obj_new.close()
+                        obj_new = None
+                        info_new = None
+                        try:
+                            os.unlink(tmp_name_c)
+                        except OSError:
+                            pass
+                        tmp_name_c = None
+                        release_exclusive_lock(None, lock_key)
+                        lock_key = None
+                        created_new = False
+                    except OSError as link_exc:
+                        if not _is_unsupported_hardlink_error(link_exc):
+                            raise
+                        # FAT32/exFAT/SMB fallback: keep `lock_key` held across O_CREAT|O_EXCL so sibling
+                        # threads cannot observe a 0-byte file.
+                        zero_bytearray(info_new.get("scrypt_key") if info_new is not None else None)
+                        obj_new.close()
+                        obj_new = None
+                        info_new = None
+                        try:
+                            os.unlink(tmp_name_c)
+                        except OSError:
+                            pass
+                        tmp_name_c = None
+                        try:
+                            fd = os.open(str(p), os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
+                            created_new = True
+                        except FileExistsError:
+                            release_exclusive_lock(None, lock_key)
+                            lock_key = None
+                            created_new = False
+                    else:
+                        try:
+                            os.unlink(tmp_name_c)
+                        except OSError:
+                            pass
+                        tmp_name_c = None
+                        _fsync_dir(p.parent)
+
+                        fd = os.open(str(p), os.O_RDWR | _O_BINARY)
+                        reacquire_os_lock(fd, p)
+                        os_locked_p = True
+
+                        # Verify no external process mutated `p` in the microsecond between os.link and lock.
+                        if (
+                            os.fstat(fd).st_size == int(info_new["file_size"])
+                            and _sha256_fd(fd) == init_digest
+                        ):
+                            obj_new._path = p
+                            obj_new._wal_enabled = True
+                            obj_new._file_anchor_salt = info_new["file_anchor_salt"]
+                            obj_new._wal_tip_hash = info_new["base_h0"]
+                            obj_new._base_file_bytes = int(info_new["base_end"])
+                            obj_new._wal_valid_end_offset = int(info_new["file_size"])
+                            obj_new._wal_inode = _posix_inode_from_stat(os.fstat(fd))
+                            obj_new._wal_pending_frames = 0
+                            obj_new._wal_pending_bytes = 0
+                            obj_new._wal_op_count = 0
+                            obj_new._wal_uncompacted_deletes = 0
+                            obj_new._loaded_srm2enc = passphrase is not None
+                            obj_new._cached_scrypt_key = info_new["scrypt_key"]
+                            obj_new._cached_scrypt_salt = info_new["scrypt_salt"]
+                            obj_new._cached_scrypt_params = info_new["scrypt_params"]
+                            if info_new.get("scrypt_key") is not None and info_new.get("scrypt_salt") is not None:
+                                obj_new._scrypt_key_check = _compute_scrypt_key_check(
+                                    info_new["scrypt_key"], info_new["scrypt_salt"]
+                                )
+                            else:
+                                obj_new._scrypt_key_check = None
+                            obj_new._auto_compact_ops = int(auto_compact_ops)
+                            obj_new._auto_compact_ratio = float(auto_compact_ratio)
+                            obj_new._shred_on_delete = bool(shred_on_delete)
+                            obj_new._wal_fd = fd
+                            obj_new._wal_lock_key = lock_key
+                            obj_new._wal_attached = True
+                            fd_owned_new = True
+                            return obj_new
+                        else:
+                            # Another OS process opened, committed, and closed `p` before we locked it:
+                            # keep our exclusive `fd` + `lock_key` and load the latest committed state.
+                            zero_bytearray(info_new.get("scrypt_key"))
+                            obj_new.close()
+                            obj_new = None
+                            info_new = None
+                            prelocked_existing = True
+                except Exception:
+                    if info_new is not None:
+                        zero_bytearray(info_new.get("scrypt_key"))
+                    if obj_new is not None:
+                        obj_new.close()
+                    if not fd_owned_new:
+                        if tmp_fd_c >= 0:
+                            try:
+                                os.close(tmp_fd_c)
+                            except OSError:
+                                pass
+                        if tmp_name_c is not None:
+                            try:
+                                os.unlink(tmp_name_c)
+                            except OSError:
+                                pass
+                        try:
+                            if lock_key is not None:
+                                release_exclusive_lock(fd if os_locked_p else None, lock_key)
+                        finally:
+                            if fd is not None:
+                                try:
+                                    os.close(fd)
+                                except OSError:
+                                    pass
+                    raise
 
         if created_new:
             assert fd is not None
             info_new = None
             obj_new = None
             fd_owned_new = False
+            had_os_lock = False
             try:
-                lock_key = acquire_exclusive_lock(fd, p)
+                if lock_key is None:
+                    lock_key = acquire_exclusive_lock(fd, p)
+                else:
+                    reacquire_os_lock(fd, p)
+                had_os_lock = True
                 obj_new = cls(
                     embedder=embedder,
                     key_dim=key_dim,
@@ -2951,16 +3141,15 @@ class RecallStore:
                 if obj_new is not None:
                     obj_new.close()
                 if not fd_owned_new:
-                    had_lock = lock_key is not None
                     try:
                         if lock_key is not None:
-                            release_exclusive_lock(fd, lock_key)
+                            release_exclusive_lock(fd if had_os_lock else None, lock_key)
                     finally:
                         try:
                             os.close(fd)
                         except OSError:
                             pass
-                    if had_lock:
+                    if had_os_lock:
                         try:
                             os.unlink(p)
                         except OSError:
@@ -2968,37 +3157,38 @@ class RecallStore:
                 raise
 
         # Open existing `.srm` file exclusively (on POSIX, verify path inode matches locked fd)
-        for _attempt in range(3):
-            fd = os.open(str(p), os.O_RDWR | _O_BINARY)
-            lock_key = None
-            try:
-                lock_key = acquire_exclusive_lock(fd, p)
-                if sys.platform != "win32":
-                    st_fd = os.fstat(fd)
-                    st_p = os.stat(p)
-                    if (st_fd.st_dev, st_fd.st_ino) != (st_p.st_dev, st_p.st_ino):
-                        release_exclusive_lock(fd, lock_key)
-                        os.close(fd)
-                        fd = None
-                        lock_key = None
-                        if _attempt == 2:
-                            raise BlockingIOError(
-                                f"Store file was concurrently replaced by another writer during open(): {p}"
-                            )
-                        time.sleep(0.01)
-                        continue
-                break
-            except Exception:
+        if not prelocked_existing:
+            for _attempt in range(3):
+                fd = os.open(str(p), os.O_RDWR | _O_BINARY)
+                lock_key = None
                 try:
-                    if lock_key is not None:
-                        release_exclusive_lock(fd, lock_key)
-                finally:
-                    if fd is not None:
-                        try:
+                    lock_key = acquire_exclusive_lock(fd, p)
+                    if sys.platform != "win32":
+                        st_fd = os.fstat(fd)
+                        st_p = os.stat(p)
+                        if (st_fd.st_dev, st_fd.st_ino) != (st_p.st_dev, st_p.st_ino):
+                            release_exclusive_lock(fd, lock_key)
                             os.close(fd)
-                        except OSError:
-                            pass
-                raise
+                            fd = None
+                            lock_key = None
+                            if _attempt == 2:
+                                raise BlockingIOError(
+                                    f"Store file was concurrently replaced by another writer during open(): {p}"
+                                )
+                            time.sleep(0.01)
+                            continue
+                    break
+                except Exception:
+                    try:
+                        if lock_key is not None:
+                            release_exclusive_lock(fd, lock_key)
+                    finally:
+                        if fd is not None:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                    raise
 
         assert fd is not None and lock_key is not None
         obj_ex: RecallStore | None = None

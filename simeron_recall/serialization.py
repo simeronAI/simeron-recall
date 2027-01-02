@@ -320,13 +320,19 @@ def _os_funlock(fd: int) -> None:
             pass
 
 
-def acquire_exclusive_lock(fd: int, path: pathlib.Path) -> pathlib.Path:
-    """Acquire non-blocking cross-platform exclusive advisory lock + process-local write guard."""
+def acquire_process_lock(path: pathlib.Path) -> pathlib.Path:
+    """Acquire only the in-process writer guard for `path` (non-blocking)."""
     key = path.resolve()
     with _PROCESS_LOCK_GUARD:
         if key in _PROCESS_LOCKED_PATHS:
             raise BlockingIOError(f"Store file is already open for writing in this process: {path}")
         _PROCESS_LOCKED_PATHS.add(key)
+    return key
+
+
+def acquire_exclusive_lock(fd: int, path: pathlib.Path) -> pathlib.Path:
+    """Acquire non-blocking cross-platform exclusive advisory lock + process-local write guard."""
+    key = acquire_process_lock(path)
     try:
         _os_flock_exclusive(fd, path)
     except Exception:
